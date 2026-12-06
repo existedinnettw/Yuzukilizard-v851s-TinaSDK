@@ -1,0 +1,22 @@
+# Mainline kernel for the Yuzukilizard: linux_latest + rebased V853 series
+# (from szemzoa/awboot linux-6.13-rc1-wip.patch) + D310T9362V1 panel + board DTS.
+{
+  lib,
+  linux_latest,
+  linuxManualConfig,
+}:
+linuxManualConfig {
+  inherit (linux_latest) version src;
+  modDirVersion = linux_latest.modDirVersion;
+  configfile = ./config;
+  allowImportFromDerivation = true;
+  kernelPatches = map (p: {
+    name = baseNameOf p;
+    patch = p;
+  }) [
+    ./0001-v853-v851s-soc-support-awboot-wip-rebased-7.2.patch
+    ./0002-drm-panel-d310t9362v1.patch
+    ./0003-dts-yuzukilizard.patch
+    ./0004-drm-sun6i-dsi-get-mod-clk-at-bind.patch
+  ];
+}

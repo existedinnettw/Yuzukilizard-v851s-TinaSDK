@@ -1,0 +1,224 @@
+diff --git a/arch/arm/boot/dts/allwinner/Makefile b/arch/arm/boot/dts/allwinner/Makefile
+index f71392a55..cdbdee649 100644
+--- a/arch/arm/boot/dts/allwinner/Makefile
++++ b/arch/arm/boot/dts/allwinner/Makefile
+@@ -203,6 +203,7 @@ DTC_FLAGS_sun8i-h3-orangepi-pc-plus := -@
+ DTC_FLAGS_sun8i-t113s-netcube-nagami-basic-carrier := -@
+ DTC_FLAGS_sun8i-v3s-netcube-kumquat := -@
+ dtb-$(CONFIG_MACH_SUN8I) += \
++	sun8i-v851s-yuzukilizard.dtb \
+ 	sun8i-a23-evb.dtb \
+ 	sun8i-a23-gt90h-v4.dtb \
+ 	sun8i-a23-inet86dz.dtb \
+diff --git a/arch/arm/boot/dts/allwinner/sun8i-v851s-yuzukilizard.dts b/arch/arm/boot/dts/allwinner/sun8i-v851s-yuzukilizard.dts
+new file mode 100644
+index 000000000..173eca893
+--- /dev/null
++++ b/arch/arm/boot/dts/allwinner/sun8i-v851s-yuzukilizard.dts
+@@ -0,0 +1,206 @@
++// SPDX-License-Identifier: (GPL-2.0+ or MIT)
++/*
++ * YuzukiHD Yuzukilizard PI AIoT rev 1.0 (stock board, 2022-10-08 schematic)
++ * with the 3.1" D310T9362V1 480x800 MIPI-DSI panel and FT6236 touch.
++ */
++
++/dts-v1/;
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/pwm/pwm.h>
++#include "sun8i-v851s.dtsi"
++
++/ {
++	model = "YuzukiHD Yuzukilizard";
++	compatible = "yuzukihd,yuzukilizard", "allwinner,sun8i-v851s", "allwinner,sun8i-v853";
++
++	aliases {
++		serial0 = &uart0;
++		mmc0 = &mmc0;
++	};
++
++	chosen {
++		stdout-path = "serial0:115200n8";
++		/*
++		 * The vendor U-Boot cannot hand us bootargs: with
++		 * CONFIG_ARM_APPENDED_DTB its own (vendor) FDT is ignored.
++		 * panic=5 reboots back into Tina on NAND after a failure.
++		 */
++		bootargs = "console=ttyS0,115200 earlycon=uart8250,mmio32,0x02500000 loglevel=7 root=/dev/mmcblk0p2 rootwait rootfstype=ext4 rw init=/sbin/init panic=5";
++	};
++
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0x40000000 0x4000000>;
++	};
++
++	reg_vcc: vcc {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc-5v";
++		regulator-min-microvolt = <5000000>;
++		regulator-max-microvolt = <5000000>;
++		regulator-always-on;
++	};
++
++	reg_vcc_3v3: vcc-3v3 {
++		compatible = "regulator-fixed";
++		regulator-name = "vcc-3v3";
++		regulator-min-microvolt = <3300000>;
++		regulator-max-microvolt = <3300000>;
++		vin-supply = <&reg_vcc>;
++		regulator-always-on;
++	};
++
++	reg_vdd_cpu: vdd-cpu {
++		compatible = "regulator-fixed";
++		regulator-name = "vdd-cpu";
++		regulator-min-microvolt = <900000>;
++		regulator-max-microvolt = <900000>;
++		vin-supply = <&reg_vcc>;
++		regulator-always-on;
++	};
++
++	leds {
++		compatible = "gpio-leds";
++
++		led-0 {
++			label = "lizard:red:status";
++			gpios = <&pio 5 6 GPIO_ACTIVE_HIGH>; /* PF6 */
++			linux,default-trigger = "heartbeat";
++		};
++	};
++
++	/* RY3730 boost converter, EN driven by DSI_PWM = PD7 (PWM6) */
++	backlight: backlight {
++		compatible = "pwm-backlight";
++		pwms = <&pwm 6 20000 0>; /* 50 kHz */
++		brightness-levels = <0 4 8 16 32 64 128 255>;
++		default-brightness-level = <6>;
++		power-supply = <&reg_vcc>;
++	};
++};
++
++&cpu0 {
++	cpu-supply = <&reg_vdd_cpu>;
++};
++
++&pio {
++	vcc-pa-supply = <&reg_vcc_3v3>;
++	vcc-pc-supply = <&reg_vcc_3v3>;
++	vcc-pd-supply = <&reg_vcc_3v3>;
++	vcc-pe-supply = <&reg_vcc_3v3>;
++	vcc-pf-supply = <&reg_vcc_3v3>;
++	vcc-ph-supply = <&reg_vcc_3v3>;
++
++	pwm6_pd7_pin: pwm6-pd7-pin {
++		pins = "PD7";
++		function = "pwm6";
++	};
++
++	/* vendor BSP enables the internal pull-ups on the touch I2C */
++	i2c2_ph11_pu_pins: i2c2-ph11-pu-pins {
++		pins = "PH11", "PH12";
++		function = "i2c2";
++		bias-pull-up;
++	};
++};
++
++/* CH343P USB-UART on the USB-C connector */
++&uart0 {
++	pinctrl-0 = <&uart0_ph9_pins>;
++	pinctrl-names = "default";
++	status = "okay";
++};
++
++&wdt {
++	status = "okay";
++};
++
++/* TF card. CD is via DAT3 on the vendor BSP; mainline polls instead. */
++&mmc0 {
++	bus-width = <4>;
++	broken-cd;
++	disable-wp;
++	vmmc-supply = <&reg_vcc_3v3>;
++	vqmmc-supply = <&reg_vcc_3v3>;
++	pinctrl-0 = <&mmc0_pins>;
++	pinctrl-names = "default";
++	status = "okay";
++};
++
++/* SPI NAND holds the Tina image: leave it alone for now. */
++&spi0 {
++	status = "disabled";
++};
++
++&pwm {
++	pinctrl-0 = <&pwm6_pd7_pin>;
++	pinctrl-names = "default";
++	status = "okay";
++};
++
++/* FPC2 touch connector */
++&i2c2 {
++	pinctrl-0 = <&i2c2_ph11_pu_pins>;
++	pinctrl-names = "default";
++	clock-frequency = <100000>;
++	status = "okay";
++
++	touchscreen@38 {
++		compatible = "focaltech,ft6236";
++		reg = <0x38>;
++		interrupt-parent = <&pio>;
++		interrupts = <7 13 IRQ_TYPE_EDGE_FALLING>; /* PH13 */
++		/*
++		 * CTP_RST (PH14) has a 10k pull-up (R41). Letting edt-ft5x06
++		 * pulse it makes the first transfer fail with a bus error.
++		 */
++		vcc-supply = <&reg_vcc_3v3>;
++		touchscreen-size-x = <480>;
++		touchscreen-size-y = <800>;
++		touchscreen-inverted-x;
++	};
++};
++
++&usb_otg {
++	dr_mode = "peripheral";
++	status = "okay";
++};
++
++&usbphy {
++	status = "okay";
++};
++
++&de {
++	status = "okay";
++};
++
++&mixer0 {
++	status = "okay";
++};
++
++&tcon_top {
++	status = "okay";
++};
++
++&tcon_lcd0 {
++	status = "okay";
++};
++
++&dphy {
++	status = "okay";
++};
++
++&dsi {
++	pinctrl-0 = <&dsi_2lane_pins>;
++	pinctrl-names = "default";
++	status = "okay";
++
++	panel@0 {
++		compatible = "yuzukihd,d310t9362v1";
++		reg = <0>;
++		power-supply = <&reg_vcc_3v3>;
++		reset-gpios = <&pio 3 8 GPIO_ACTIVE_LOW>; /* PD8 = DSI_RST */
++		backlight = <&backlight>;
++	};
++};

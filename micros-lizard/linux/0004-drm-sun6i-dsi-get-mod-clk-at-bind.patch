@@ -1,0 +1,39 @@
+diff --git a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+index c35b70d83..68e680f93 100644
+--- a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
++++ b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+@@ -1054,6 +1054,16 @@ static int sun6i_dsi_bind(struct device *dev, struct device *master,
+ 	struct sun6i_dsi *dsi = dev_get_drvdata(dev);
+ 	int ret;
+ 
++	if (dsi->variant->has_mod_clk && !dsi->mod_clk) {
++		dsi->mod_clk = devm_clk_get(dev, "mod");
++		if (IS_ERR(dsi->mod_clk)) {
++			ret = PTR_ERR(dsi->mod_clk);
++			dsi->mod_clk = NULL;
++			return dev_err_probe(dev, ret,
++					     "Couldn't get the DSI mod clock\n");
++		}
++	}
++
+ 	drm_encoder_helper_add(&dsi->encoder,
+ 			       &sun6i_dsi_enc_helper_funcs);
+ 	ret = drm_simple_encoder_init(drm, &dsi->encoder,
+@@ -1154,7 +1164,16 @@ static int sun6i_dsi_probe(struct platform_device *pdev)
+ 
+ 	if (variant->has_mod_clk) {
+ 		dsi->mod_clk = devm_clk_get(dev, "mod");
+-		if (IS_ERR(dsi->mod_clk)) {
++		/*
++		 * On V853/D1 the mod clock is a gate provided by the TCON TOP,
++		 * which only registers its clocks when the DRM components
++		 * bind. Waiting for it here would deadlock (the master cannot
++		 * bind before we are probed), so fetch it again in bind().
++		 */
++		if (dsi->mod_clk == ERR_PTR(-EPROBE_DEFER) &&
++		    !variant->set_mod_clk) {
++			dsi->mod_clk = NULL;
++		} else if (IS_ERR(dsi->mod_clk)) {
+ 			dev_err(dev, "Couldn't get the DSI mod clock\n");
+ 			ret = PTR_ERR(dsi->mod_clk);
+ 			goto err_attach_clk;

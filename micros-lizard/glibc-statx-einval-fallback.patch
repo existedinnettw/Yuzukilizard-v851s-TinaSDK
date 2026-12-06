@@ -1,0 +1,26 @@
+diff -ru a/sysdeps/unix/sysv/linux/fstatat64.c b/sysdeps/unix/sysv/linux/fstatat64.c
+--- a/sysdeps/unix/sysv/linux/fstatat64.c	2026-12-06 07:57:56.179931550 +0800
++++ b/sysdeps/unix/sysv/linux/fstatat64.c	2026-12-06 07:57:56.199979156 +0800
+@@ -149,7 +149,9 @@
+ #if FSTATAT_USE_STATX
+   r = fstatat64_time64_statx (fd, file, buf, flag);
+ # ifndef __ASSUME_STATX
+-  if (r == -ENOSYS)
++  /* Some vendor kernels (Allwinner Tina 4.9) return EINVAL, not ENOSYS,
++     for the unimplemented statx syscall number.  */
++  if (r == -ENOSYS || r == -EINVAL)
+     r = fstatat64_time64_stat (fd, file, buf, flag);
+ # endif
+ #else
+diff -ru a/sysdeps/unix/sysv/linux/statx.c b/sysdeps/unix/sysv/linux/statx.c
+--- a/sysdeps/unix/sysv/linux/statx.c	2026-12-06 07:57:56.179995000 +0800
++++ b/sysdeps/unix/sysv/linux/statx.c	2026-12-06 07:57:56.200106305 +0800
+@@ -29,7 +29,7 @@
+ #ifdef __ASSUME_STATX
+   return ret;
+ #else
+-  if (ret == 0 || errno != ENOSYS)
++  if (ret == 0 || (errno != ENOSYS && errno != EINVAL))
+     /* Preserve non-error/non-ENOSYS return values.  */
+     return ret;
+   else
