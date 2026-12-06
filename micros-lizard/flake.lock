@@ -8,14 +8,17 @@
         "oci-tool": "oci-tool"
       },
       "locked": {
-        "lastModified": 1796536350,
-        "narHash": "sha256-/fdzJxWAryXQefwLnD6XG2nDSDYwd3s5SE5DZl24VE0=",
-        "path": "/home/morgana/uc/micros",
-        "type": "path"
+        "lastModified": 1796536581,
+        "narHash": "sha256-6oilTQFwSCl9Wz0WkHswV9CIRXHgeQ4bW/omtLYmmos=",
+        "owner": "existedinnettw",
+        "repo": "micros",
+        "rev": "1e5dc6853a6cd81a9a550817804e94f89552eede",
+        "type": "github"
       },
       "original": {
-        "path": "/home/morgana/uc/micros",
-        "type": "path"
+        "owner": "existedinnettw",
+        "repo": "micros",
+        "type": "github"
       }
     },
     "ndg": {

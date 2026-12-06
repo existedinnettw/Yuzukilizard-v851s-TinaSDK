@@ -28,6 +28,30 @@ dd if=sd-image-release of=/dev/sdX bs=1M conv=fsync
 
 U-Boot: `sunxi_card0_probe; fatload mmc 0:1 0x42000000 boot.img; bootm 0x42000000`.
 
+### Booting from the card automatically
+
+The vendor U-Boot's environment (saved in SPI NAND) is changed once, over
+serial at the `=>` prompt, so it tries the card first and falls back to Tina
+on NAND:
+
+```
+setenv sd_probe sunxi_card0_probe
+setenv sd_load 'mw.l 0x42000000 0 0x200; fatload mmc 0:1 0x42000000 boot.img'
+setenv sd_boot 'bootm 0x42000000'
+setenv boot_normal 'run sd_probe sd_load sd_boot; sunxi_flash read 44800000 ${boot_partition};bootm 44800000'
+saveenv
+```
+
+`bootcmd` (`run setargs_nand_ubi boot_normal`) is left alone; the vendor
+"update bootcmd" step at boot rewrites `bootcmd`, not `boot_normal`.
+`run a b c` stops at the first failing command, so no card or no `boot.img`
+falls through to the NAND boot. The probe must come first: `fatload` on an
+unprobed MMC data-aborts and hangs. The `mw.l` clears the boot.img header
+area so a stale image in RAM is never booted. Note `panic=5`: a MicrOS
+kernel that panics reboots into the card again; remove the card to get Tina.
+
+To undo: `setenv boot_normal 'sunxi_flash read 44800000 ${boot_partition};bootm 44800000'; saveenv`.
+
 Other outputs: `bootFiles-*`, `rootfs-*`, `toplevel-*`, `linux-lizard`.
 Unsuffixed `sdImage`/`rootfs`/`bootFiles`/`toplevel` are the debug ones.
 

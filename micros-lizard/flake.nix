@@ -2,7 +2,7 @@
   description = "MicrOS on Yuzukilizard (Allwinner V851s), mainline kernel";
 
   inputs = {
-    micros.url = "path:/home/morgana/uc/micros";
+    micros.url = "github:existedinnettw/micros";
     nixpkgs.follows = "micros/nixpkgs";
   };
 
