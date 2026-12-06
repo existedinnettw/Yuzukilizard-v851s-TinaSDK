@@ -161,7 +161,7 @@ index 000000000..173eca893
 +&i2c2 {
 +	pinctrl-0 = <&i2c2_ph11_pu_pins>;
 +	pinctrl-names = "default";
-+	clock-frequency = <100000>;
++	clock-frequency = <400000>;
 +	status = "okay";
 +
 +	touchscreen@38 {

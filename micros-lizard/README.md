@@ -53,6 +53,28 @@ With `CONFIG_ARM_APPENDED_DTB` the kernel ignores the vendor U-Boot's
 writes each profile's command line into the DTB with `fdtput`; setting
 `bootargs` in U-Boot has no effect.
 
+## Display and touch
+
+- The LVGL demo (`lvgl-demo [widgets|benchmark|music|stress|gestures]`)
+  runs landscape (800x480): `LV_ROTATION=0|90|180|270`, default 90. The
+  fbdev driver rotates in software; LVGL rotates touch input to match.
+- `vt.global_cursor_default=0` hides the fbcon cursor (it showed as a black
+  dot in the top-left corner under the app).
+- **Touch I2C must run at 400 kHz** (as in Tina). At 100 kHz the ~1.7 ms
+  read of the FT6236 touch registers overlaps the controller's own update:
+  Y (read after X) came back torn (true 380 read as 504, 761, 256, ...) and
+  the second finger's data, read last, was almost always lost, so only one
+  finger worked and dragging jittered.
+- LVGL 9.6 with `LV_USE_GESTURE_RECOGNITION` gives pinch / rotate /
+  two-finger swipe. **LVGL 9.6 bug:** the rotate recognizer allocates its
+  config zeroed and never applies `LV_INDEV_DEF_GESTURE_ROTATION_THRESHOLD`,
+  so its threshold is 0 rad, every two-finger touch is recognized as a
+  rotation at once and pinch/swipe never fire. `main.c` sets the thresholds
+  with `lv_indev_set_rotation_rad_threshold()` / `..._pinch_*_threshold()`.
+  `LV_GESTURE_DEBUG=1` prints the recognizer states.
+- LVGL uses libc malloc: software rotation needs a second draw-buffer-sized
+  allocation that does not fit LVGL's built-in 256 KB pool (segfault).
+
 ## Known MicrOS issues
 
 Found while building the release profile; worked around here unless noted.
