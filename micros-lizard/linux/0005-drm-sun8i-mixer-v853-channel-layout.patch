@@ -1,0 +1,39 @@
+diff --git a/drivers/gpu/drm/sun4i/sun8i_mixer.c b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+index 32f11c9ee..71b0ed51d 100644
+--- a/drivers/gpu/drm/sun4i/sun8i_mixer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_mixer.c
+@@ -838,19 +838,30 @@ static const struct sun8i_mixer_cfg sun50i_a64_mixer0_cfg = {
+ 	.vi_num		= 1,
+ };
+ 
++/*
++ * The V853 mixer has three channels: two VI channels (0x2000, 0x3000, both
++ * with a scaler) and one UI channel (0x4000) without a scaler, see the BSP's
++ * de_feat.h (CHN_NUM 3, VI_CHN_NUM 2). Describing it as 1 VI + 1 UI makes the
++ * driver program VI channel 1 with the UI register layout; the layer address
++ * then lands in a pitch register, the mixer fetches from address 0 and stalls,
++ * and the TCON never receives a pixel.
++ *
++ * Run the DE from the fixed 300 MHz peripheral clock like the BSP does, so it
++ * does not follow pll-video when the TCON reprograms it.
++ */
+ static const struct sun8i_mixer_cfg sun8i_v853_mixer_cfg = {
+ 	.lay_cfg = {
+ 		.ccsc		= CCSC_MIXER0_LAYOUT,
+ 		.de_type	= SUN8I_MIXER_DE2,
+-		.vi_scaler_num	= 1,
+-		.scaler_mask	= 0xf,
++		.vi_scaler_num	= 2,
++		.scaler_mask	= 0x3,
+ 		.scanline_yuv	= 2048,
+ 		.de2_fcc_alpha	= 1,
+ 	},
+ 	.de_type	= SUN8I_MIXER_DE2,
+-	.mod_rate	= 297000000,
++	.mod_rate	= 300000000,
+ 	.ui_num		= 1,
+-	.vi_num		= 1,
++	.vi_num		= 2,
+ };
+ 
+ static const struct sun8i_mixer_cfg sun50i_a64_mixer1_cfg = {

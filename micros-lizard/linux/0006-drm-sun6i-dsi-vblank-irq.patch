@@ -1,0 +1,161 @@
+diff --git a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+index 68e680f93..c6db31841 100644
+--- a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
++++ b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+@@ -9,6 +9,7 @@
+ #include <linux/clk.h>
+ #include <linux/component.h>
+ #include <linux/crc-ccitt.h>
++#include <linux/interrupt.h>
+ #include <linux/module.h>
+ #include <linux/of_address.h>
+ #include <linux/phy/phy-mipi-dphy.h>
+@@ -25,6 +26,7 @@
+ #include <drm/drm_print.h>
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_simple_kms_helper.h>
++#include <drm/drm_vblank.h>
+ 
+ #include "sun4i_crtc.h"
+ #include "sun4i_tcon.h"
+@@ -35,6 +37,10 @@
+ #define SUN6I_DSI_CTL_REG		0x000
+ #define SUN6I_DSI_CTL_EN			BIT(0)
+ 
++#define SUN6I_DSI_GINT0_REG		0x004
++#define SUN6I_DSI_GINT0_VIDEO_VBLK_EN		BIT(2)
++#define SUN6I_DSI_GINT0_VIDEO_VBLK_FLAG		BIT(18)
++
+ #define SUN6I_DSI_BASIC_CTL_REG		0x00c
+ #define SUN6I_DSI_BASIC_CTL_TRAIL_INV(n)		(((n) & 0xf) << 4)
+ #define SUN6I_DSI_BASIC_CTL_TRAIL_FILL		BIT(3)
+@@ -792,6 +798,18 @@ static void sun6i_dsi_encoder_enable(struct drm_encoder *encoder)
+ 	udelay(1000);
+ 
+ 	sun6i_dsi_start(dsi, DSI_START_HSD);
++
++	if (dsi->variant->has_vblank_irq) {
++		/*
++		 * The interrupt logic only runs while the bus clock is on;
++		 * regmap-mmio-clk would otherwise gate it between accesses.
++		 */
++		clk_prepare_enable(dsi->bus_clk);
++		WRITE_ONCE(dsi->crtc, encoder->crtc);
++		regmap_write(dsi->regs, SUN6I_DSI_GINT0_REG,
++			     SUN6I_DSI_GINT0_VIDEO_VBLK_FLAG |
++			     SUN6I_DSI_GINT0_VIDEO_VBLK_EN);
++	}
+ }
+ 
+ static void sun6i_dsi_encoder_disable(struct drm_encoder *encoder)
+@@ -800,6 +818,14 @@ static void sun6i_dsi_encoder_disable(struct drm_encoder *encoder)
+ 
+ 	DRM_DEBUG_DRIVER("Disabling DSI output\n");
+ 
++	if (dsi->variant->has_vblank_irq) {
++		regmap_write(dsi->regs, SUN6I_DSI_GINT0_REG,
++			     SUN6I_DSI_GINT0_VIDEO_VBLK_FLAG);
++		WRITE_ONCE(dsi->crtc, NULL);
++		synchronize_irq(dsi->irq);
++		clk_disable_unprepare(dsi->bus_clk);
++	}
++
+ 	if (dsi->panel) {
+ 		drm_panel_disable(dsi->panel);
+ 		drm_panel_unprepare(dsi->panel);
+@@ -1109,6 +1135,40 @@ static const struct component_ops sun6i_dsi_ops = {
+ 	.unbind	= sun6i_dsi_unbind,
+ };
+ 
++static irqreturn_t sun6i_dsi_irq_handler(int irq, void *data)
++{
++	struct sun6i_dsi *dsi = data;
++	struct sun4i_crtc *scrtc;
++	struct drm_crtc *crtc;
++	unsigned long flags;
++	u32 val;
++
++	regmap_read(dsi->regs, SUN6I_DSI_GINT0_REG, &val);
++	if (!(val & SUN6I_DSI_GINT0_VIDEO_VBLK_FLAG))
++		return IRQ_NONE;
++
++	/* Flags are write-1-to-clear; keep the enable bits as they are. */
++	regmap_write(dsi->regs, SUN6I_DSI_GINT0_REG,
++		     (val & GENMASK(15, 0)) | SUN6I_DSI_GINT0_VIDEO_VBLK_FLAG);
++
++	crtc = READ_ONCE(dsi->crtc);
++	if (!crtc)
++		return IRQ_HANDLED;
++
++	drm_crtc_handle_vblank(crtc);
++
++	scrtc = drm_crtc_to_sun4i_crtc(crtc);
++	spin_lock_irqsave(&crtc->dev->event_lock, flags);
++	if (scrtc->event) {
++		drm_crtc_send_vblank_event(crtc, scrtc->event);
++		drm_crtc_vblank_put(crtc);
++		scrtc->event = NULL;
++	}
++	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
++
++	return IRQ_HANDLED;
++}
++
+ static int sun6i_dsi_probe(struct platform_device *pdev)
+ {
+ 	const struct sun6i_dsi_variant *variant;
+@@ -1162,6 +1222,21 @@ static int sun6i_dsi_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	if (variant->has_vblank_irq) {
++		dsi->irq = platform_get_irq(pdev, 0);
++		if (dsi->irq < 0) {
++			ret = dsi->irq;
++			goto err_attach_clk;
++		}
++
++		ret = devm_request_irq(dev, dsi->irq, sun6i_dsi_irq_handler, 0,
++				       dev_name(dev), dsi);
++		if (ret) {
++			dev_err(dev, "Couldn't request the DSI IRQ\n");
++			goto err_attach_clk;
++		}
++	}
++
+ 	if (variant->has_mod_clk) {
+ 		dsi->mod_clk = devm_clk_get(dev, "mod");
+ 		/*
+@@ -1242,6 +1317,7 @@ static const struct sun6i_dsi_variant sun50i_a64_mipi_dsi_variant = {
+ 
+ static const struct sun6i_dsi_variant sun50i_a100_mipi_dsi_variant = {
+ 	.has_mod_clk	= true,
++	.has_vblank_irq	= true,
+ };
+ 
+ static const struct of_device_id sun6i_dsi_of_table[] = {
+diff --git a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h
+index f1ddefe0f..37df316fa 100644
+--- a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h
++++ b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.h
+@@ -18,6 +18,11 @@
+ struct sun6i_dsi_variant {
+ 	bool			has_mod_clk;
+ 	bool			set_mod_clk;
++	/*
++	 * In video mode the TCON (CPU/trigger interface) raises no vblank
++	 * interrupt on these SoCs; the DSI block does (BSP: DSI_VERSION_40).
++	 */
++	bool			has_vblank_irq;
+ };
+ 
+ struct sun6i_dsi {
+@@ -36,6 +41,8 @@ struct sun6i_dsi {
+ 	struct mipi_dsi_device	*device;
+ 	struct drm_device	*drm;
+ 	struct drm_panel	*panel;
++	struct drm_crtc		*crtc;	/* set while vblank irq is live */
++	int			irq;
+ 
+ 	const struct sun6i_dsi_variant *variant;
+ };

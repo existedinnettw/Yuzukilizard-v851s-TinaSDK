@@ -1,0 +1,80 @@
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.c b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+index 67047e3b6..c12be5fa8 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.c
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.c
+@@ -392,6 +392,14 @@ static void sun4i_tcon0_mode_set_cpu(struct sun4i_tcon *tcon,
+ 	 */
+ 	regmap_read(tcon->regs, SUN4I_TCON0_DCLK_REG, &tcon_div);
+ 	tcon_div &= GENMASK(6, 0);
++	/*
++	 * The V853/D1 BSP (SUNXI_DSI_PASSIVE_BUG) always computes the block
++	 * space for 4 lanes. With the real lane count (2 on the Lizard panel)
++	 * the TCON frame lands out of phase with the DSI frame and the picture
++	 * is shifted and wrapped.
++	 */
++	if (tcon->quirks->dsi_bsp_v40_timing)
++		lanes = 4;
+ 	block_space = mode->htotal * bpp / (tcon_div * lanes);
+ 	block_space -= mode->hdisplay + 40;
+ 
+@@ -402,8 +410,20 @@ static void sun4i_tcon0_mode_set_cpu(struct sun4i_tcon *tcon,
+ 	regmap_write(tcon->regs, SUN4I_TCON0_CPU_TRI1_REG,
+ 		     SUN4I_TCON0_CPU_TRI1_BLOCK_NUM(mode->vdisplay));
+ 
+-	start_delay = (mode->crtc_vtotal - mode->crtc_vdisplay - 10 - 1);
+-	start_delay = start_delay * mode->crtc_htotal * 149;
++	if (tcon->quirks->dsi_bsp_v40_timing) {
++		/*
++		 * Here the DSI block starts its frame one line after the
++		 * TCON (video start delay 1, see sun6i_mipi_dsi), and the TCON
++		 * start delay carries the vertical blanking. Scale chosen to
++		 * match the BSP's register value (0x1ae2 for the D310T9362V1
++		 * timings); the BSP formula is (vt - y - 9) * ht * k / dclk / 8.
++		 */
++		start_delay = mode->crtc_vtotal - mode->crtc_vdisplay - 8 - 1;
++		start_delay = start_delay * mode->crtc_htotal * 30;
++	} else {
++		start_delay = (mode->crtc_vtotal - mode->crtc_vdisplay - 10 - 1);
++		start_delay = start_delay * mode->crtc_htotal * 149;
++	}
+ 	start_delay = start_delay / (mode->crtc_clock / 1000) / 8;
+ 	regmap_write(tcon->regs, SUN4I_TCON0_CPU_TRI2_REG,
+ 		     SUN4I_TCON0_CPU_TRI2_TRANS_START_SET(10) |
+@@ -1541,6 +1561,7 @@ static const struct sun4i_tcon_quirks sun9i_a80_tcon_tv_quirks = {
+ static const struct sun4i_tcon_quirks sun20i_d1_lcd_quirks = {
+ 	.has_channel_0		= true,
+ 	.dclk_min_div		= 1,
++	.dsi_bsp_v40_timing	= true,
+ 	.set_mux		= sun8i_r40_tcon_tv_set_mux,
+ };
+ 
+diff --git a/drivers/gpu/drm/sun4i/sun4i_tcon.h b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+index fa23aa23f..6c0d1ba66 100644
+--- a/drivers/gpu/drm/sun4i/sun4i_tcon.h
++++ b/drivers/gpu/drm/sun4i/sun4i_tcon.h
+@@ -244,6 +244,7 @@ struct sun4i_tcon_quirks {
+ 	bool	supports_lvds;   /* Does the TCON support an LVDS output? */
+ 	bool	polarity_in_ch0; /* some tcon1 channels have polarity bits in tcon0 pol register */
+ 	u8	dclk_min_div;	/* minimum divider for TCON0 DCLK */
++	bool	dsi_bsp_v40_timing; /* DSI trigger timing of the BSP's DSI_VERSION_40 */
+ 
+ 	/* callback to handle tcon muxing options */
+ 	int	(*set_mux)(struct sun4i_tcon *, const struct drm_encoder *);
+diff --git a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+index c6db31841..1e7afc213 100644
+--- a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
++++ b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+@@ -373,6 +373,13 @@ static u16 sun6i_dsi_get_video_start_delay(struct sun6i_dsi *dsi,
+ {
+ 	u16 delay = mode->vtotal - (mode->vsync_start - mode->vdisplay) + 1;
+ 
++	/*
++	 * The DSI_VERSION_40 BSP starts the DSI frame right away and lets the
++	 * TCON start delay carry the blanking ("put start_delay to tcon").
++	 */
++	if (dsi->variant->has_vblank_irq)
++		return 1;
++
+ 	if (delay > mode->vtotal)
+ 		delay = delay % mode->vtotal;
+ 

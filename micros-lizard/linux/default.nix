@@ -18,5 +18,8 @@ linuxManualConfig {
     ./0002-drm-panel-d310t9362v1.patch
     ./0003-dts-yuzukilizard.patch
     ./0004-drm-sun6i-dsi-get-mod-clk-at-bind.patch
+    ./0005-drm-sun8i-mixer-v853-channel-layout.patch
+    ./0006-drm-sun6i-dsi-vblank-irq.patch
+    ./0007-drm-sun4i-v853-dsi-bsp-trigger-timing.patch
   ];
 }
