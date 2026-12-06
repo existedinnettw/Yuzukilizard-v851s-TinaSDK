@@ -1,32 +1,18 @@
 {pkgs, lib, ...}: let
   lvgl-demo = pkgs.callPackage ./lvgl-demo {};
 in {
+  # Shared by the debug and release profiles (profiles/*.nix).
+  _module.args.lvgl-demo = lvgl-demo;
+
   # The vendor (Tina) 4.9 kernel + U-Boot on SPI NAND boot us; no initrd,
   # the kernel mounts the TF card directly and runs stage-2 as init.
   system.modulesTree = lib.mkForce [(pkgs.runCommand "no-kernel-modules" {} "mkdir -p $out/lib/modules")];
-
-  fileSystems."/" = {
-    device = "/dev/mmcblk0p2";
-    fsType = "ext4";
-  };
 
   # nixos-core's stdio-capture helper runs `/bin/sh -c "exec tee ..."` before
   # /run/booted-system exists. With no initrd, /bin/sh survives from the
   # previous boot, tee is not found, stdout becomes a broken pipe and the
   # Rust init panics (exit 101) on every boot after the first.
   boot.init.stage2Path = "/run/booted-system/sw/bin:${pkgs.busybox}/bin";
-
-  services.getty.enable = true;
-
-  # DEVELOPMENT IMAGE: passwordless root on the serial console, for register
-  # dumps (/dev/mem) and reboots during bring-up. Remove for anything real.
-  users.root.password = lib.mkForce "";
-
-  users.micros = {
-    uid = 1000;
-    gid = 1000;
-    password = "";
-  };
 
   # nixpkgs cross bug: skarnet configure runs a bare `pkg-config` that is not
   # in nativeBuildInputs. Provide the target-prefixed wrapper.
@@ -73,12 +59,6 @@ in {
 
   networking.firewall.enable = false;
   networking.nftables.enable = false;
-
-  environment.systemPackages = [
-    lvgl-demo
-    # dump display/DSI/I2C registers for comparison with the vendor kernel
-    (pkgs.writeShellScriptBin "lizard-regdump" (builtins.readFile ./lizard-regdump.sh))
-  ];
 
   micros.services.lvgl-demo = {
     startOnBoot = true;

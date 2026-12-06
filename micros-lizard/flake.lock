@@ -8,8 +8,8 @@
         "oci-tool": "oci-tool"
       },
       "locked": {
-        "lastModified": 1796494933,
-        "narHash": "sha256-0RkyOl4/HPIetHkgLNu/3UtQq/OPHfsbhpVay58vKZw=",
+        "lastModified": 1796536350,
+        "narHash": "sha256-/fdzJxWAryXQefwLnD6XG2nDSDYwd3s5SE5DZl24VE0=",
         "path": "/home/morgana/uc/micros",
         "type": "path"
       },

@@ -1,0 +1,81 @@
+# MicrOS on the Yuzukilizard (Allwinner V851s)
+
+Mainline Linux 7.2.8 + [MicrOS](https://github.com/existedinnettw/micros)
+(runit) for the Lizard board. The vendor U-Boot on SPI NAND boots `boot.img`
+from the TF card's FAT partition; NAND is left untouched.
+
+## Profiles
+
+| | debug | release |
+|---|---|---|
+| root fs | ext4, read-write | xz squashfs, read-only, tmpfs overlay |
+| login | MicrOS getty (shadow login + PAM) | busybox getty + login |
+| userland | coreutils, util-linux, procps, ... | busybox, runit, the app |
+| services | getty, syslog, chrony, networking, setuid wrappers, lvgl-demo | console, mdevd, lvgl-demo |
+| closure | 140 MiB | 70 MiB (38 MB in the image after pruning) |
+| root image | 143 MB | 10 MB |
+| SD image | 367 MB | 61 MB |
+| RAM after boot | 18 MB | 14 MB |
+
+Both use the same kernel. Root logs in with an empty password on ttyS0
+(115200) in both; for a locked-down release set `users.root.password` in
+`profiles/release.nix` to a hash (`mkpasswd -m sha-512`).
+
+```sh
+nix build .#sdImage-release -o sd-image-release   # or .#sdImage-debug
+dd if=sd-image-release of=/dev/sdX bs=1M conv=fsync
+```
+
+U-Boot: `sunxi_card0_probe; fatload mmc 0:1 0x42000000 boot.img; bootm 0x42000000`.
+
+Other outputs: `bootFiles-*`, `rootfs-*`, `toplevel-*`, `linux-lizard`.
+Unsuffixed `sdImage`/`rootfs`/`bootFiles`/`toplevel` are the debug ones.
+
+### Release details
+
+- **Read-only root.** `/sbin/init` is a small busybox script: it mounts a
+  tmpfs on `/.rw`, overlays it on the squashfs, moves `/dev`, `pivot_root`s
+  (old root on `/.ro`) and execs MicrOS stage 2. Nothing is written to the
+  card; runtime changes are lost on reboot. Needs `CONFIG_OVERLAY_FS=y`.
+- **Pruning.** The store is copied into the image and docs, headers, static
+  libraries, glibc locale sources/translations/gconv modules and the gcc
+  sanitizer runtimes are deleted (glibc alone goes from 30 MB to ~1 MB).
+  The build fails if any `DT_NEEDED` library is missing afterwards.
+- **Dropped:** PAM (getty, shadow built `pam = null; withTcb = false`),
+  chrony (gnutls, p11-kit, unbound), syslog, networking, setuid
+  mount/umount wrappers (full util-linux, sqlite, kernel headers), kmod
+  (no modules), CA bundle, `/etc/services`.
+
+## Kernel command line
+
+With `CONFIG_ARM_APPENDED_DTB` the kernel ignores the vendor U-Boot's
+`bootargs` and uses `/chosen/bootargs` from the appended DTB. `flake.nix`
+writes each profile's command line into the DTB with `fdtput`; setting
+`bootargs` in U-Boot has no effect.
+
+## Known MicrOS issues
+
+Found while building the release profile; worked around here unless noted.
+
+1. **Disabled services still get `/etc/service` files.** The runit
+   `serviceBuilder` (`init-systems/runit/backend.nix`) puts
+   `inherit (value) enable;` beside `name`/`value` in `mapAttrs'`, where it
+   is ignored, so `micros.services.<n>.enable = false` still installs the
+   service. The boot manager also starts every `startOnBoot` service
+   without checking `enable`. Workaround (`profiles/release.nix`): set
+   `startOnBoot = false` and disable the
+   `environment.etc."service/<n>/{run,down,log/run}"` entries.
+2. **The setuid-wrapper service needs GNU coreutils.** Its start script
+   (`security/wrappers.nix`) uses `ln --symbolic --force --no-dereference`,
+   which busybox `ln` rejects; with busybox-only PATH it fails with
+   `ln: unrecognized option '--symbolic'`. Workaround: the service is
+   disabled in release (there are no wrappers).
+3. **`hostname: not found` during activation** (both profiles; the prompt
+   showed `(none) login:`). `activation.nix` called a bare `hostname`, which
+   is not on the activation PATH. Fixed in MicrOS: use busybox's.
+4. Activation scripts hardcode coreutils, findutils, gnugrep (+ bash,
+   pcre2), shadow and util-linux-minimal on their PATH (~15 MB), so they
+   cannot be dropped from the closure by configuration.
+5. Harmless warnings on every boot without an initrd:
+   `no --early-mount-script` and `stdio capture unavailable` (no `/bin/sh`
+   before activation).
