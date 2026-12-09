@@ -113,8 +113,11 @@ SRGGB10, with exposure, analogue gain, vblank and flip controls). Frames
 are `SRGGB10`, one sample per 16-bit word, 3840 bytes per line. There is
 no hardware 3A or demosaic. `lizard-cam` (`camera/`) subtracts the black
 level (`-k`, default 64), does grey-world white balance, a simple
-auto-exposure loop and a 2x2-binning debayer (about 2 fps at 1080p on the
-CPU). The camera FPC (FPC1, 24 pin) only works one way round: if the GC2053
+auto-exposure loop and a 2x2-binning debayer. It asks for cached capture
+buffers (`V4L2_MEMORY_FLAG_NON_COHERENT`; the default coherent ones are
+uncached on ARMv7 and CPU reads were 7x slower): stats only ~18 fps,
+960x540 NV12 output ~9 fps on the 912 MHz Cortex-A7 (`-u` forces the
+uncached buffers, ~2 fps). The sensor itself runs at 30 fps. The camera FPC (FPC1, 24 pin) only works one way round: if the GC2053
 does not answer on I2C (`-ENXIO` at probe), flip the cable.
 
 ```sh

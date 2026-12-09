@@ -6,7 +6,7 @@ stdenv.mkDerivation {
   src = ./lizard-cam.c;
   dontUnpack = true;
   buildPhase = ''
-    $CC -O2 -Wall -o lizard-cam $src -lm
+    $CC -O3 -mtune=cortex-a7 -Wall -o lizard-cam $src -lm
   '';
   installPhase = ''
     install -Dm755 lizard-cam $out/bin/lizard-cam

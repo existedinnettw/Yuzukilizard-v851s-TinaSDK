@@ -11,6 +11,7 @@
  *   -r   write the last raw frame (16-bit LE samples) as-is
  *   -a   simple auto exposure/gain on the green channel
  *   -k   sensor black level in 10-bit units (default 64), subtracted first
+ *   -u   use the default uncached (coherent) buffers instead of cached ones
  *   -e/-g  fixed V4L2 exposure (lines) / analogue gain (64 = 1x)
  *
  * Per-frame statistics go to stderr.
@@ -227,9 +228,10 @@ int main(int argc, char **argv)
 	uint8_t *nv12 = NULL;
 	FILE *fo = NULL;
 	double t0;
-	int wbr = 256, wbb = 256, black = 64;
+	int wbr = 256, wbb = 256, black = 64, uncached = 0;
+	double tp, tproc = 0;
 
-	while ((opt = getopt(argc, argv, "d:n:e:g:ao:p:s:r:k:")) != -1) {
+	while ((opt = getopt(argc, argv, "d:n:e:g:ao:p:s:r:k:u")) != -1) {
 		switch (opt) {
 		case 'd': dev = optarg; break;
 		case 'n': frames = atoi(optarg); break;
@@ -237,6 +239,7 @@ int main(int argc, char **argv)
 		case 'g': gain = atoi(optarg); break;
 		case 'a': ae = 1; break;
 		case 'k': black = atoi(optarg); break;
+		case 'u': uncached = 1; break;
 		case 'o': out = optarg; break;
 		case 'p': ppm = optarg; break;
 		case 's': scale = atoi(optarg) & ~1; break;
@@ -283,10 +286,19 @@ int main(int argc, char **argv)
 	rb.count = NBUF;
 	rb.type = type;
 	rb.memory = V4L2_MEMORY_MMAP;
+	/*
+	 * Coherent buffers are mapped uncached on ARMv7 and CPU reads from
+	 * them are very slow; ask for cached ones (vb2 syncs on DQBUF).
+	 */
+	if (!uncached)
+		rb.flags = V4L2_MEMORY_FLAG_NON_COHERENT;
 	if (xioctl(fd, VIDIOC_REQBUFS, &rb) < 0 || rb.count < 2) {
 		perror("REQBUFS");
 		return 1;
 	}
+	fprintf(stderr, "%u buffers, %s\n", rb.count,
+		!uncached && (rb.capabilities & V4L2_BUF_CAP_SUPPORTS_MMAP_CACHE_HINTS) &&
+		(rb.flags & V4L2_MEMORY_FLAG_NON_COHERENT) ? "cached" : "uncached");
 	for (i = 0; i < (int)rb.count; i++) {
 		struct v4l2_buffer b = { .type = type, .memory = V4L2_MEMORY_MMAP,
 					 .index = i };
@@ -341,8 +353,10 @@ int main(int argc, char **argv)
 			break;
 		}
 
+		tp = now();
 		debayer_bin(bufs[b.index].p, w, h, stride16,
 			    fmt.fmt.pix.pixelformat, wbr, wbb, nv12, &st);
+		tproc += now() - tp;
 		mr = (double)st.sum[0] / st.n;
 		mg = (double)st.sum[1] / st.n;
 		mb = (double)st.sum[2] / st.n;
@@ -401,6 +415,8 @@ int main(int argc, char **argv)
 	if (i)
 		fprintf(stderr, "%d frames in %.2f s (%.1f fps)\n", i, now() - t0,
 			i / (now() - t0));
+	if (i)
+		fprintf(stderr, "processing: %.1f ms/frame\n", tproc * 1000 / i);
 	xioctl(fd, VIDIOC_STREAMOFF, &type);
 	if (fo && fo != stdout)
 		fclose(fo);
