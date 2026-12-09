@@ -1,5 +1,6 @@
 # Mainline kernel for the Yuzukilizard: linux_latest + rebased V853 series
-# (from szemzoa/awboot linux-6.13-rc1-wip.patch) + D310T9362V1 panel + board DTS.
+# (from szemzoa/awboot linux-6.13-rc1-wip.patch) + D310T9362V1 panel + board DTS
+# + cedar VE char device (vendor encoder libs), GC2053 sensor, V853 CSI raw capture.
 {
   lib,
   linux_latest,
@@ -21,5 +22,8 @@ linuxManualConfig {
     ./0005-drm-sun8i-mixer-v853-channel-layout.patch
     ./0006-drm-sun6i-dsi-vblank-irq.patch
     ./0007-drm-sun4i-v853-dsi-bsp-trigger-timing.patch
+    ./0008-staging-media-sunxi-cedar-ve.patch
+    ./0009-media-i2c-gc2053.patch
+    ./0010-media-sunxi-v853-csi-raw-capture.patch
   ];
 }

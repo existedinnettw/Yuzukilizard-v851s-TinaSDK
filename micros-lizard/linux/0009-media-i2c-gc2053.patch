@@ -1,0 +1,744 @@
+From d29dade829544afc1a174350467f6b5247130341 Mon Sep 17 00:00:00 2001
+From: existedinnettw <ben.sung@hyarks.com>
+Date: Wed, 9 Dec 2026 01:23:02 +0800
+Subject: [PATCH 09/10] media: i2c: add GalaxyCore GC2053 sensor driver
+
+---
+ drivers/media/i2c/Kconfig  |  10 +
+ drivers/media/i2c/Makefile |   1 +
+ drivers/media/i2c/gc2053.c | 690 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 701 insertions(+)
+ create mode 100644 drivers/media/i2c/gc2053.c
+
+diff --git a/drivers/media/i2c/Kconfig b/drivers/media/i2c/Kconfig
+index 5d173e0ec..c18f79d43 100644
+--- a/drivers/media/i2c/Kconfig
++++ b/drivers/media/i2c/Kconfig
+@@ -100,6 +100,16 @@ config VIDEO_GC08A3
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called gc08a3.
+ 
++config VIDEO_GC2053
++	tristate "GalaxyCore GC2053 sensor support"
++	select V4L2_CCI_I2C
++	help
++	  This is a V4L2 sensor-level driver for the GalaxyCore GC2053
++	  2 Mpixel RAW10 MIPI CSI-2 camera sensor.
++
++	  To compile this driver as a module, choose M here: the
++	  module will be called gc2053.
++
+ config VIDEO_GC2145
+ 	select V4L2_CCI_I2C
+ 	tristate "GalaxyCore GC2145 sensor support"
+diff --git a/drivers/media/i2c/Makefile b/drivers/media/i2c/Makefile
+index e45359efe..d18ae22d5 100644
+--- a/drivers/media/i2c/Makefile
++++ b/drivers/media/i2c/Makefile
+@@ -41,6 +41,7 @@ obj-$(CONFIG_VIDEO_GC0308) += gc0308.o
+ obj-$(CONFIG_VIDEO_GC0310) += gc0310.o
+ obj-$(CONFIG_VIDEO_GC05A2) += gc05a2.o
+ obj-$(CONFIG_VIDEO_GC08A3) += gc08a3.o
++obj-$(CONFIG_VIDEO_GC2053) += gc2053.o
+ obj-$(CONFIG_VIDEO_GC2145) += gc2145.o
+ obj-$(CONFIG_VIDEO_HI556) += hi556.o
+ obj-$(CONFIG_VIDEO_HI846) += hi846.o
+diff --git a/drivers/media/i2c/gc2053.c b/drivers/media/i2c/gc2053.c
+new file mode 100644
+index 000000000..39f76e0c2
+--- /dev/null
++++ b/drivers/media/i2c/gc2053.c
+@@ -0,0 +1,690 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * GalaxyCore GC2053 1/2.9" 2 MP CMOS sensor, MIPI CSI-2 (2 lanes, RAW10).
++ *
++ * Register settings and gain table from the Allwinner V853 BSP
++ * sunxi-vin gc2053_mipi.c (GPL-2.0).
++ */
++
++#include <linux/clk.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/regulator/consumer.h>
++#include <linux/units.h>
++
++#include <media/v4l2-cci.h>
++#include <media/v4l2-ctrls.h>
++#include <media/v4l2-fwnode.h>
++#include <media/v4l2-subdev.h>
++
++#define GC2053_REG_PAGE		CCI_REG8(0xfe)
++#define GC2053_REG_CHIP_ID_H	CCI_REG8(0xf0)
++#define GC2053_REG_CHIP_ID_L	CCI_REG8(0xf1)
++#define GC2053_CHIP_ID		0x2053
++
++/* page 0 */
++#define GC2053_REG_EXP_H	CCI_REG8(0x03)
++#define GC2053_REG_EXP_L	CCI_REG8(0x04)
++#define GC2053_REG_FLIP		CCI_REG8(0x17)
++#define GC2053_REG_VTS_H	CCI_REG8(0x41)
++#define GC2053_REG_VTS_L	CCI_REG8(0x42)
++#define GC2053_REG_STREAM	CCI_REG8(0x3e)
++
++#define GC2053_STREAM_ON	0x91
++#define GC2053_STREAM_OFF	0x00
++#define GC2053_FLIP_BASE	0x80
++
++#define GC2053_WIDTH		1920
++#define GC2053_HEIGHT		1080
++#define GC2053_NATIVE_WIDTH	1928
++#define GC2053_NATIVE_HEIGHT	1096
++#define GC2053_MBUS_CODE	MEDIA_BUS_FMT_SRGGB10_1X10
++
++#define GC2053_LINK_FREQ	297000000ULL	/* 594 Mbps/lane */
++#define GC2053_LANES		2
++#define GC2053_BPP		10
++/* line time 29.63 us (HTS 2200 @ 74.25 MHz) expressed in pixel-rate units */
++#define GC2053_PIXEL_RATE	(GC2053_LINK_FREQ * 2 * GC2053_LANES / GC2053_BPP)
++#define GC2053_HTS		3520
++#define GC2053_VTS_DEF		1125	/* 30 fps */
++#define GC2053_VTS_MAX		0x3fff
++#define GC2053_EXP_MIN		1
++#define GC2053_EXP_MARGIN	16
++
++#define GC2053_GAIN_MIN		64	/* 1/64 units: 64 = 1x */
++#define GC2053_GAIN_MAX		7073
++
++#define GC2053_XCLK_FREQ	(24 * HZ_PER_MHZ)
++
++static const char *const gc2053_supply_names[] = {
++	"dovdd", "avdd", "dvdd",
++};
++
++static const s64 gc2053_link_freqs[] = { GC2053_LINK_FREQ };
++
++#define P0(r)	CCI_REG8(r)
++
++/*
++ * 1920x1080@30 (sensor window 1928x1096), mclk 24 MHz, 594 Mbps x 2 lanes.
++ * The page register (0xfe) is part of the sequence; everything ends on
++ * page 0. Streaming (0x3e = 0x91) is written separately.
++ */
++static const struct cci_reg_sequence gc2053_1080p30_regs[] = {
++	/* system */
++	{ P0(0xfe), 0x80 }, { P0(0xfe), 0x80 }, { P0(0xfe), 0x80 },
++	{ P0(0xfe), 0x00 }, { P0(0xf2), 0x00 }, { P0(0xf3), 0x00 },
++	{ P0(0xf4), 0x36 }, { P0(0xf5), 0xc0 }, { P0(0xf6), 0x44 },
++	{ P0(0xf7), 0x01 }, { P0(0xf8), 0x63 }, { P0(0xf9), 0x40 },
++	{ P0(0xfc), 0x8e },
++	/* CISCTL & analog */
++	{ P0(0xfe), 0x00 }, { P0(0x87), 0x18 }, { P0(0xee), 0x30 },
++	{ P0(0xd0), 0xb7 }, { P0(0x03), 0x04 }, { P0(0x04), 0x60 },
++	{ P0(0x05), 0x04 }, { P0(0x06), 0x4c }, { P0(0x07), 0x00 },
++	{ P0(0x08), 0x11 }, { P0(0x09), 0x00 }, { P0(0x0a), 0x02 },
++	{ P0(0x0b), 0x00 }, { P0(0x0c), 0x02 }, { P0(0x0d), 0x04 },
++	{ P0(0x0e), 0x48 }, { P0(0x12), 0xe2 }, { P0(0x13), 0x16 },
++	{ P0(0x19), 0x0a }, { P0(0x21), 0x1c }, { P0(0x28), 0x0a },
++	{ P0(0x29), 0x24 }, { P0(0x2b), 0x04 }, { P0(0x32), 0xf8 },
++	{ P0(0x37), 0x03 }, { P0(0x39), 0x15 }, { P0(0x43), 0x07 },
++	{ P0(0x44), 0x40 }, { P0(0x46), 0x0b }, { P0(0x4b), 0x20 },
++	{ P0(0x4e), 0x08 }, { P0(0x55), 0x20 }, { P0(0x66), 0x05 },
++	{ P0(0x67), 0x05 }, { P0(0x77), 0x01 }, { P0(0x78), 0x00 },
++	{ P0(0x7c), 0x93 }, { P0(0x8c), 0x12 }, { P0(0x8d), 0x92 },
++	{ P0(0x90), 0x01 }, { P0(0x9d), 0x10 }, { P0(0xce), 0x7c },
++	{ P0(0xd2), 0x41 }, { P0(0xd3), 0xdc }, { P0(0xe6), 0x50 },
++	/* gain */
++	{ P0(0xb6), 0xc0 }, { P0(0xb0), 0x70 }, { P0(0xb1), 0x01 },
++	{ P0(0xb2), 0x00 }, { P0(0xb3), 0x00 }, { P0(0xb4), 0x00 },
++	{ P0(0xb8), 0x01 }, { P0(0xb9), 0x00 },
++	/* black level */
++	{ P0(0x26), 0x30 }, { P0(0xfe), 0x01 }, { P0(0x40), 0x23 },
++	{ P0(0x55), 0x07 }, { P0(0x60), 0x40 }, { P0(0xfe), 0x04 },
++	{ P0(0x14), 0x78 }, { P0(0x15), 0x78 }, { P0(0x16), 0x78 },
++	{ P0(0x17), 0x78 },
++	/* window */
++	{ P0(0xfe), 0x01 }, { P0(0x92), 0x00 }, { P0(0x94), 0x03 },
++	{ P0(0x95), 0x04 }, { P0(0x96), 0x48 }, { P0(0x97), 0x07 },
++	{ P0(0x98), 0x88 },
++	/* ISP */
++	{ P0(0xfe), 0x01 }, { P0(0x01), 0x05 }, { P0(0x02), 0x89 },
++	{ P0(0x04), 0x01 }, { P0(0x07), 0xa6 }, { P0(0x08), 0xa9 },
++	{ P0(0x09), 0xa8 }, { P0(0x0a), 0xa7 }, { P0(0x0b), 0xff },
++	{ P0(0x0c), 0xff }, { P0(0x0f), 0x00 }, { P0(0x50), 0x1c },
++	{ P0(0x89), 0x03 }, { P0(0xfe), 0x04 }, { P0(0x28), 0x86 },
++	{ P0(0x29), 0x86 }, { P0(0x2a), 0x86 }, { P0(0x2b), 0x68 },
++	{ P0(0x2c), 0x68 }, { P0(0x2d), 0x68 }, { P0(0x2e), 0x68 },
++	{ P0(0x2f), 0x68 }, { P0(0x30), 0x4f }, { P0(0x31), 0x68 },
++	{ P0(0x32), 0x67 }, { P0(0x33), 0x66 }, { P0(0x34), 0x66 },
++	{ P0(0x35), 0x66 }, { P0(0x36), 0x66 }, { P0(0x37), 0x66 },
++	{ P0(0x38), 0x62 }, { P0(0x39), 0x62 }, { P0(0x3a), 0x62 },
++	{ P0(0x3b), 0x62 }, { P0(0x3c), 0x62 }, { P0(0x3d), 0x62 },
++	{ P0(0x3e), 0x62 }, { P0(0x3f), 0x62 },
++	/* MIPI */
++	{ P0(0xfe), 0x01 }, { P0(0x9a), 0x06 }, { P0(0xfe), 0x00 },
++	{ P0(0x7b), 0x2a }, { P0(0x23), 0x2d }, { P0(0xfe), 0x03 },
++	{ P0(0x01), 0x27 }, { P0(0x02), 0x56 }, { P0(0x03), 0x8e },
++	{ P0(0x12), 0x80 }, { P0(0x13), 0x07 }, { P0(0x15), 0x12 },
++	{ P0(0xfe), 0x00 }, { P0(0x17), 0x83 },
++};
++
++/* analog gain steps: regs 0xb4, 0xb3, 0xb8, 0xb9 and the gain in 1/64 */
++static const u8 gc2053_again_regs[][4] = {
++	{ 0x00, 0x00, 0x01, 0x00 }, { 0x00, 0x10, 0x01, 0x0c },
++	{ 0x00, 0x20, 0x01, 0x1b }, { 0x00, 0x30, 0x01, 0x2c },
++	{ 0x00, 0x40, 0x01, 0x3f }, { 0x00, 0x50, 0x02, 0x16 },
++	{ 0x00, 0x60, 0x02, 0x35 }, { 0x00, 0x70, 0x03, 0x16 },
++	{ 0x00, 0x80, 0x04, 0x02 }, { 0x00, 0x90, 0x04, 0x31 },
++	{ 0x00, 0xa0, 0x05, 0x32 }, { 0x00, 0xb0, 0x06, 0x35 },
++	{ 0x00, 0xc0, 0x08, 0x04 }, { 0x00, 0x5a, 0x09, 0x19 },
++	{ 0x00, 0x83, 0x0b, 0x0f }, { 0x00, 0x93, 0x0d, 0x12 },
++	{ 0x00, 0x84, 0x10, 0x00 }, { 0x00, 0x94, 0x12, 0x3a },
++	{ 0x01, 0x2c, 0x1a, 0x02 }, { 0x01, 0x3c, 0x1b, 0x20 },
++	{ 0x00, 0x8c, 0x20, 0x0f }, { 0x00, 0x9c, 0x26, 0x07 },
++	{ 0x02, 0x64, 0x36, 0x21 }, { 0x02, 0x74, 0x37, 0x3a },
++	{ 0x00, 0xc6, 0x3d, 0x02 }, { 0x00, 0xdc, 0x3f, 0x3f },
++	{ 0x02, 0x85, 0x3f, 0x3f }, { 0x02, 0x95, 0x3f, 0x3f },
++	{ 0x00, 0xce, 0x3f, 0x3f },
++};
++
++static const u16 gc2053_again_level[] = {
++	64, 74, 89, 102, 127, 147, 177, 203, 260, 300, 361, 415,
++	504, 581, 722, 832, 1027, 1182, 1408, 1621, 1990, 2291, 2850, 3282,
++	4048, 5180, 5500, 6744, 7073,
++};
++
++struct gc2053 {
++	struct device *dev;
++	struct regmap *regmap;
++	struct v4l2_subdev sd;
++	struct media_pad pad;
++
++	struct clk *xclk;
++	struct gpio_desc *reset_gpio;
++	struct gpio_desc *pwdn_gpio;
++	struct regulator_bulk_data supplies[ARRAY_SIZE(gc2053_supply_names)];
++
++	struct v4l2_ctrl_handler ctrls;
++	struct v4l2_ctrl *exposure;
++	struct v4l2_ctrl *vblank;
++	struct v4l2_ctrl *hflip;
++	struct v4l2_ctrl *vflip;
++};
++
++static inline struct gc2053 *to_gc2053(struct v4l2_subdev *sd)
++{
++	return container_of(sd, struct gc2053, sd);
++}
++
++static int gc2053_power_on(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct gc2053 *gc = to_gc2053(sd);
++	int ret;
++
++	gpiod_set_value_cansleep(gc->pwdn_gpio, 1);
++	gpiod_set_value_cansleep(gc->reset_gpio, 1);
++
++	ret = clk_prepare_enable(gc->xclk);
++	if (ret)
++		return ret;
++	usleep_range(1000, 2000);
++
++	ret = regulator_bulk_enable(ARRAY_SIZE(gc->supplies), gc->supplies);
++	if (ret) {
++		clk_disable_unprepare(gc->xclk);
++		return ret;
++	}
++	usleep_range(1000, 2000);
++
++	gpiod_set_value_cansleep(gc->pwdn_gpio, 0);
++	usleep_range(10000, 12000);
++	gpiod_set_value_cansleep(gc->reset_gpio, 0);
++	usleep_range(10000, 12000);
++
++	return 0;
++}
++
++static int gc2053_power_off(struct device *dev)
++{
++	struct v4l2_subdev *sd = dev_get_drvdata(dev);
++	struct gc2053 *gc = to_gc2053(sd);
++
++	clk_disable_unprepare(gc->xclk);
++	regulator_bulk_disable(ARRAY_SIZE(gc->supplies), gc->supplies);
++	gpiod_set_value_cansleep(gc->pwdn_gpio, 1);
++	gpiod_set_value_cansleep(gc->reset_gpio, 1);
++
++	return 0;
++}
++
++static int gc2053_set_gain(struct gc2053 *gc, u32 gain)
++{
++	unsigned int i, n = ARRAY_SIZE(gc2053_again_level);
++	u32 dgain;
++	int ret = 0;
++
++	for (i = 0; i < n - 1; i++)
++		if (gain < gc2053_again_level[i + 1])
++			break;
++
++	/* remaining gain is digital, 6.6 fixed point */
++	dgain = gain * 64 / gc2053_again_level[i];
++
++	cci_write(gc->regmap, GC2053_REG_PAGE, 0x04, &ret);
++	cci_write(gc->regmap, CCI_REG8(0x24), gain >= 30 * 64 ? 1 : 0, &ret);
++	cci_write(gc->regmap, CCI_REG8(0x25), 0, &ret);
++	cci_write(gc->regmap, CCI_REG8(0x27), 0, &ret);
++	cci_write(gc->regmap, GC2053_REG_PAGE, 0x00, &ret);
++	cci_write(gc->regmap, CCI_REG8(0xb4), gc2053_again_regs[i][0], &ret);
++	cci_write(gc->regmap, CCI_REG8(0xb3), gc2053_again_regs[i][1], &ret);
++	cci_write(gc->regmap, CCI_REG8(0xb8), gc2053_again_regs[i][2], &ret);
++	cci_write(gc->regmap, CCI_REG8(0xb9), gc2053_again_regs[i][3], &ret);
++	cci_write(gc->regmap, CCI_REG8(0xb1), (dgain >> 6) & 0xff, &ret);
++	cci_write(gc->regmap, CCI_REG8(0xb2), (dgain & 0x3f) << 2, &ret);
++
++	return ret;
++}
++
++static int gc2053_set_ctrl(struct v4l2_ctrl *ctrl)
++{
++	struct gc2053 *gc = container_of(ctrl->handler, struct gc2053, ctrls);
++	int ret = 0;
++	u32 vts;
++
++	if (ctrl->id == V4L2_CID_VBLANK) {
++		s64 max = GC2053_HEIGHT + ctrl->val - GC2053_EXP_MARGIN;
++
++		__v4l2_ctrl_modify_range(gc->exposure, gc->exposure->minimum,
++					 max, 1, min(gc->exposure->val, max));
++	}
++
++	if (!pm_runtime_get_if_in_use(gc->dev))
++		return 0;
++
++	switch (ctrl->id) {
++	case V4L2_CID_EXPOSURE:
++		cci_write(gc->regmap, GC2053_REG_PAGE, 0x00, &ret);
++		cci_write(gc->regmap, GC2053_REG_EXP_H, (ctrl->val >> 8) & 0x3f,
++			  &ret);
++		cci_write(gc->regmap, GC2053_REG_EXP_L, ctrl->val & 0xff, &ret);
++		break;
++	case V4L2_CID_ANALOGUE_GAIN:
++		ret = gc2053_set_gain(gc, ctrl->val);
++		break;
++	case V4L2_CID_VBLANK:
++		vts = GC2053_HEIGHT + ctrl->val;
++		cci_write(gc->regmap, GC2053_REG_PAGE, 0x00, &ret);
++		cci_write(gc->regmap, GC2053_REG_VTS_H, (vts >> 8) & 0x3f, &ret);
++		cci_write(gc->regmap, GC2053_REG_VTS_L, vts & 0xff, &ret);
++		break;
++	case V4L2_CID_HFLIP:
++	case V4L2_CID_VFLIP:
++		/*
++		 * The module is mounted so that the vendor default (mirror +
++		 * flip, 0x83) is upright; the sensor keeps RGGB order.
++		 */
++		cci_write(gc->regmap, GC2053_REG_PAGE, 0x00, &ret);
++		cci_write(gc->regmap, GC2053_REG_FLIP, GC2053_FLIP_BASE |
++			  (gc->hflip->val ? 0 : BIT(0)) |
++			  (gc->vflip->val ? 0 : BIT(1)), &ret);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++
++	pm_runtime_put(gc->dev);
++	return ret;
++}
++
++static const struct v4l2_ctrl_ops gc2053_ctrl_ops = {
++	.s_ctrl = gc2053_set_ctrl,
++};
++
++static int gc2053_enable_streams(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state, u32 pad,
++				 u64 streams_mask)
++{
++	struct gc2053 *gc = to_gc2053(sd);
++	int ret;
++
++	ret = pm_runtime_resume_and_get(gc->dev);
++	if (ret)
++		return ret;
++
++	ret = cci_multi_reg_write(gc->regmap, gc2053_1080p30_regs,
++				  ARRAY_SIZE(gc2053_1080p30_regs), NULL);
++	if (ret)
++		goto err;
++
++	ret = __v4l2_ctrl_handler_setup(&gc->ctrls);
++	if (ret)
++		goto err;
++
++	ret = cci_write(gc->regmap, GC2053_REG_STREAM, GC2053_STREAM_ON, NULL);
++	if (ret)
++		goto err;
++
++	return 0;
++
++err:
++	pm_runtime_put(gc->dev);
++	return ret;
++}
++
++static int gc2053_disable_streams(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state, u32 pad,
++				  u64 streams_mask)
++{
++	struct gc2053 *gc = to_gc2053(sd);
++	int ret = 0;
++
++	cci_write(gc->regmap, GC2053_REG_PAGE, 0x00, &ret);
++	cci_write(gc->regmap, GC2053_REG_STREAM, GC2053_STREAM_OFF, &ret);
++	pm_runtime_put(gc->dev);
++
++	return ret;
++}
++
++static void gc2053_fill_fmt(struct v4l2_mbus_framefmt *fmt)
++{
++	fmt->width = GC2053_WIDTH;
++	fmt->height = GC2053_HEIGHT;
++	fmt->code = GC2053_MBUS_CODE;
++	fmt->field = V4L2_FIELD_NONE;
++	fmt->colorspace = V4L2_COLORSPACE_RAW;
++	fmt->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
++	fmt->quantization = V4L2_QUANTIZATION_FULL_RANGE;
++	fmt->xfer_func = V4L2_XFER_FUNC_NONE;
++}
++
++static int gc2053_enum_mbus_code(struct v4l2_subdev *sd,
++				 struct v4l2_subdev_state *state,
++				 struct v4l2_subdev_mbus_code_enum *code)
++{
++	if (code->index)
++		return -EINVAL;
++	code->code = GC2053_MBUS_CODE;
++	return 0;
++}
++
++static int gc2053_enum_frame_size(struct v4l2_subdev *sd,
++				  struct v4l2_subdev_state *state,
++				  struct v4l2_subdev_frame_size_enum *fse)
++{
++	if (fse->index || fse->code != GC2053_MBUS_CODE)
++		return -EINVAL;
++	fse->min_width = fse->max_width = GC2053_WIDTH;
++	fse->min_height = fse->max_height = GC2053_HEIGHT;
++	return 0;
++}
++
++static int gc2053_set_fmt(struct v4l2_subdev *sd,
++			  struct v4l2_subdev_state *state,
++			  struct v4l2_subdev_format *fmt)
++{
++	gc2053_fill_fmt(&fmt->format);
++	*v4l2_subdev_state_get_format(state, 0) = fmt->format;
++	return 0;
++}
++
++static int gc2053_get_selection(struct v4l2_subdev *sd,
++				struct v4l2_subdev_state *state,
++				struct v4l2_subdev_selection *sel)
++{
++	switch (sel->target) {
++	case V4L2_SEL_TGT_CROP:
++	case V4L2_SEL_TGT_CROP_DEFAULT:
++		sel->r.left = (GC2053_NATIVE_WIDTH - GC2053_WIDTH) / 2;
++		sel->r.top = (GC2053_NATIVE_HEIGHT - GC2053_HEIGHT) / 2;
++		sel->r.width = GC2053_WIDTH;
++		sel->r.height = GC2053_HEIGHT;
++		return 0;
++	case V4L2_SEL_TGT_CROP_BOUNDS:
++	case V4L2_SEL_TGT_NATIVE_SIZE:
++		sel->r.left = 0;
++		sel->r.top = 0;
++		sel->r.width = GC2053_NATIVE_WIDTH;
++		sel->r.height = GC2053_NATIVE_HEIGHT;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int gc2053_init_state(struct v4l2_subdev *sd,
++			     struct v4l2_subdev_state *state)
++{
++	gc2053_fill_fmt(v4l2_subdev_state_get_format(state, 0));
++	return 0;
++}
++
++static const struct v4l2_subdev_video_ops gc2053_video_ops = {
++	.s_stream = v4l2_subdev_s_stream_helper,
++};
++
++static const struct v4l2_subdev_pad_ops gc2053_pad_ops = {
++	.enum_mbus_code = gc2053_enum_mbus_code,
++	.enum_frame_size = gc2053_enum_frame_size,
++	.get_fmt = v4l2_subdev_get_fmt,
++	.set_fmt = gc2053_set_fmt,
++	.get_selection = gc2053_get_selection,
++	.enable_streams = gc2053_enable_streams,
++	.disable_streams = gc2053_disable_streams,
++};
++
++static const struct v4l2_subdev_ops gc2053_subdev_ops = {
++	.video = &gc2053_video_ops,
++	.pad = &gc2053_pad_ops,
++};
++
++static const struct v4l2_subdev_internal_ops gc2053_internal_ops = {
++	.init_state = gc2053_init_state,
++};
++
++static int gc2053_init_controls(struct gc2053 *gc)
++{
++	struct v4l2_ctrl_handler *h = &gc->ctrls;
++	const struct v4l2_ctrl_ops *ops = &gc2053_ctrl_ops;
++	struct v4l2_fwnode_device_properties props;
++	struct v4l2_ctrl *ctrl;
++	int ret;
++
++	v4l2_ctrl_handler_init(h, 10);
++
++	ctrl = v4l2_ctrl_new_int_menu(h, ops, V4L2_CID_LINK_FREQ, 0, 0,
++				      gc2053_link_freqs);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	v4l2_ctrl_new_std(h, ops, V4L2_CID_PIXEL_RATE, GC2053_PIXEL_RATE,
++			  GC2053_PIXEL_RATE, 1, GC2053_PIXEL_RATE);
++
++	ctrl = v4l2_ctrl_new_std(h, ops, V4L2_CID_HBLANK,
++				 GC2053_HTS - GC2053_WIDTH,
++				 GC2053_HTS - GC2053_WIDTH, 1,
++				 GC2053_HTS - GC2053_WIDTH);
++	if (ctrl)
++		ctrl->flags |= V4L2_CTRL_FLAG_READ_ONLY;
++
++	gc->vblank = v4l2_ctrl_new_std(h, ops, V4L2_CID_VBLANK,
++				       GC2053_VTS_DEF - GC2053_HEIGHT,
++				       GC2053_VTS_MAX - GC2053_HEIGHT, 1,
++				       GC2053_VTS_DEF - GC2053_HEIGHT);
++
++	gc->exposure = v4l2_ctrl_new_std(h, ops, V4L2_CID_EXPOSURE,
++					 GC2053_EXP_MIN,
++					 GC2053_VTS_DEF - GC2053_EXP_MARGIN, 1,
++					 GC2053_VTS_DEF - GC2053_EXP_MARGIN);
++
++	v4l2_ctrl_new_std(h, ops, V4L2_CID_ANALOGUE_GAIN, GC2053_GAIN_MIN,
++			  GC2053_GAIN_MAX, 1, 4 * GC2053_GAIN_MIN);
++
++	gc->hflip = v4l2_ctrl_new_std(h, ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
++	gc->vflip = v4l2_ctrl_new_std(h, ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
++	v4l2_ctrl_cluster(2, &gc->hflip);
++
++	ret = v4l2_fwnode_device_parse(gc->dev, &props);
++	if (ret)
++		goto err;
++	v4l2_ctrl_new_fwnode_properties(h, ops, &props);
++
++	if (h->error) {
++		ret = h->error;
++		goto err;
++	}
++
++	gc->sd.ctrl_handler = h;
++	return 0;
++
++err:
++	v4l2_ctrl_handler_free(h);
++	return ret;
++}
++
++static int gc2053_check_endpoint(struct device *dev)
++{
++	struct v4l2_fwnode_endpoint bus_cfg = {
++		.bus_type = V4L2_MBUS_CSI2_DPHY,
++	};
++	struct fwnode_handle *ep;
++	unsigned long bitmap;
++	int ret;
++
++	ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(dev), 0, 0, 0);
++	if (!ep)
++		return dev_err_probe(dev, -EINVAL, "missing endpoint\n");
++
++	ret = v4l2_fwnode_endpoint_alloc_parse(ep, &bus_cfg);
++	fwnode_handle_put(ep);
++	if (ret)
++		return dev_err_probe(dev, ret, "endpoint parse failed\n");
++
++	if (bus_cfg.bus.mipi_csi2.num_data_lanes != GC2053_LANES)
++		ret = dev_err_probe(dev, -EINVAL, "need %u data lanes\n",
++				    GC2053_LANES);
++	else
++		ret = v4l2_link_freq_to_bitmap(dev, bus_cfg.link_frequencies,
++					       bus_cfg.nr_of_link_frequencies,
++					       gc2053_link_freqs,
++					       ARRAY_SIZE(gc2053_link_freqs),
++					       &bitmap);
++
++	v4l2_fwnode_endpoint_free(&bus_cfg);
++	return ret;
++}
++
++static int gc2053_identify(struct gc2053 *gc)
++{
++	u64 hi = 0, lo = 0;
++	int ret = 0;
++
++	cci_write(gc->regmap, GC2053_REG_PAGE, 0x00, &ret);
++	cci_read(gc->regmap, GC2053_REG_CHIP_ID_H, &hi, &ret);
++	cci_read(gc->regmap, GC2053_REG_CHIP_ID_L, &lo, &ret);
++	if (ret)
++		return dev_err_probe(gc->dev, ret, "failed to read chip id\n");
++
++	if (((hi << 8) | lo) != GC2053_CHIP_ID)
++		return dev_err_probe(gc->dev, -ENODEV,
++				     "unexpected chip id 0x%02llx%02llx\n",
++				     hi, lo);
++	return 0;
++}
++
++static int gc2053_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct gc2053 *gc;
++	unsigned int i;
++	int ret;
++
++	gc = devm_kzalloc(dev, sizeof(*gc), GFP_KERNEL);
++	if (!gc)
++		return -ENOMEM;
++	gc->dev = dev;
++
++	ret = gc2053_check_endpoint(dev);
++	if (ret)
++		return ret;
++
++	gc->regmap = devm_cci_regmap_init_i2c(client, 8);
++	if (IS_ERR(gc->regmap))
++		return PTR_ERR(gc->regmap);
++
++	gc->xclk = devm_v4l2_sensor_clk_get_legacy(dev, NULL, true,
++						   GC2053_XCLK_FREQ);
++	if (IS_ERR(gc->xclk))
++		return dev_err_probe(dev, PTR_ERR(gc->xclk), "xclk\n");
++	if (clk_get_rate(gc->xclk) != GC2053_XCLK_FREQ)
++		dev_warn(dev, "xclk is %lu Hz, expected 24 MHz\n",
++			 clk_get_rate(gc->xclk));
++
++	for (i = 0; i < ARRAY_SIZE(gc->supplies); i++)
++		gc->supplies[i].supply = gc2053_supply_names[i];
++	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(gc->supplies),
++				      gc->supplies);
++	if (ret)
++		return dev_err_probe(dev, ret, "regulators\n");
++
++	gc->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(gc->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(gc->reset_gpio), "reset\n");
++	gc->pwdn_gpio = devm_gpiod_get_optional(dev, "powerdown",
++						GPIOD_OUT_HIGH);
++	if (IS_ERR(gc->pwdn_gpio))
++		return dev_err_probe(dev, PTR_ERR(gc->pwdn_gpio), "powerdown\n");
++
++	v4l2_i2c_subdev_init(&gc->sd, client, &gc2053_subdev_ops);
++	gc->sd.internal_ops = &gc2053_internal_ops;
++
++	ret = gc2053_power_on(dev);
++	if (ret)
++		return ret;
++	ret = gc2053_identify(gc);
++	if (ret)
++		goto err_power;
++
++	ret = gc2053_init_controls(gc);
++	if (ret)
++		goto err_power;
++
++	gc->sd.flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
++	gc->sd.entity.function = MEDIA_ENT_F_CAM_SENSOR;
++	gc->pad.flags = MEDIA_PAD_FL_SOURCE;
++	ret = media_entity_pads_init(&gc->sd.entity, 1, &gc->pad);
++	if (ret)
++		goto err_ctrls;
++
++	gc->sd.state_lock = gc->ctrls.lock;
++	ret = v4l2_subdev_init_finalize(&gc->sd);
++	if (ret)
++		goto err_entity;
++
++	pm_runtime_set_active(dev);
++	pm_runtime_enable(dev);
++	pm_runtime_set_autosuspend_delay(dev, 1000);
++	pm_runtime_use_autosuspend(dev);
++	pm_runtime_idle(dev);
++
++	ret = v4l2_async_register_subdev_sensor(&gc->sd);
++	if (ret)
++		goto err_pm;
++
++	dev_info(dev, "GC2053 found\n");
++	return 0;
++
++err_pm:
++	pm_runtime_disable(dev);
++	pm_runtime_set_suspended(dev);
++	v4l2_subdev_cleanup(&gc->sd);
++err_entity:
++	media_entity_cleanup(&gc->sd.entity);
++err_ctrls:
++	v4l2_ctrl_handler_free(&gc->ctrls);
++err_power:
++	gc2053_power_off(dev);
++	return ret;
++}
++
++static void gc2053_remove(struct i2c_client *client)
++{
++	struct v4l2_subdev *sd = i2c_get_clientdata(client);
++	struct gc2053 *gc = to_gc2053(sd);
++
++	v4l2_async_unregister_subdev(sd);
++	v4l2_subdev_cleanup(sd);
++	media_entity_cleanup(&sd->entity);
++	v4l2_ctrl_handler_free(&gc->ctrls);
++
++	pm_runtime_disable(&client->dev);
++	if (!pm_runtime_status_suspended(&client->dev))
++		gc2053_power_off(&client->dev);
++	pm_runtime_set_suspended(&client->dev);
++}
++
++static DEFINE_RUNTIME_DEV_PM_OPS(gc2053_pm_ops, gc2053_power_off,
++				 gc2053_power_on, NULL);
++
++static const struct of_device_id gc2053_of_match[] = {
++	{ .compatible = "galaxycore,gc2053" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, gc2053_of_match);
++
++static struct i2c_driver gc2053_driver = {
++	.driver = {
++		.name = "gc2053",
++		.of_match_table = gc2053_of_match,
++		.pm = pm_ptr(&gc2053_pm_ops),
++	},
++	.probe = gc2053_probe,
++	.remove = gc2053_remove,
++};
++module_i2c_driver(gc2053_driver);
++
++MODULE_DESCRIPTION("GalaxyCore GC2053 camera sensor driver");
++MODULE_LICENSE("GPL");
+-- 
+2.56.0
+

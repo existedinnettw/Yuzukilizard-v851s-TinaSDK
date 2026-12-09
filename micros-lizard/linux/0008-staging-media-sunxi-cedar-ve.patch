@@ -1,0 +1,902 @@
+From 475c539098080f476b2803a2f44bc5024287a4ed Mon Sep 17 00:00:00 2001
+From: existedinnettw <ben.sung@hyarks.com>
+Date: Wed, 9 Dec 2026 01:23:01 +0800
+Subject: [PATCH 08/10] staging: media: sunxi: add cedar_ve (vendor ABI
+ /dev/cedar_dev) driver for V853
+
+---
+ drivers/staging/media/sunxi/Kconfig          |   1 +
+ drivers/staging/media/sunxi/Makefile         |   1 +
+ drivers/staging/media/sunxi/cedar/Kconfig    |  17 +
+ drivers/staging/media/sunxi/cedar/Makefile   |   1 +
+ drivers/staging/media/sunxi/cedar/cedar_ve.c | 828 +++++++++++++++++++
+ 5 files changed, 848 insertions(+)
+ create mode 100644 drivers/staging/media/sunxi/cedar/Kconfig
+ create mode 100644 drivers/staging/media/sunxi/cedar/Makefile
+ create mode 100644 drivers/staging/media/sunxi/cedar/cedar_ve.c
+
+diff --git a/drivers/staging/media/sunxi/Kconfig b/drivers/staging/media/sunxi/Kconfig
+index 62a486aba..5d0174813 100644
+--- a/drivers/staging/media/sunxi/Kconfig
++++ b/drivers/staging/media/sunxi/Kconfig
+@@ -12,6 +12,7 @@ config VIDEO_SUNXI
+ if VIDEO_SUNXI
+ 
+ source "drivers/staging/media/sunxi/cedrus/Kconfig"
++source "drivers/staging/media/sunxi/cedar/Kconfig"
+ source "drivers/staging/media/sunxi/sun6i-isp/Kconfig"
+ 
+ endif
+diff --git a/drivers/staging/media/sunxi/Makefile b/drivers/staging/media/sunxi/Makefile
+index 3d20b2f0e..65fc14a04 100644
+--- a/drivers/staging/media/sunxi/Makefile
++++ b/drivers/staging/media/sunxi/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0
+ obj-$(CONFIG_VIDEO_SUNXI_CEDRUS)	+= cedrus/
+ obj-$(CONFIG_VIDEO_SUN6I_ISP)		+= sun6i-isp/
++obj-$(CONFIG_VIDEO_SUNXI_CEDAR)	+= cedar/
+diff --git a/drivers/staging/media/sunxi/cedar/Kconfig b/drivers/staging/media/sunxi/cedar/Kconfig
+new file mode 100644
+index 000000000..ee64f3b9b
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedar/Kconfig
+@@ -0,0 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0
++config VIDEO_SUNXI_CEDAR
++	tristate "Allwinner cedar video engine (vendor userspace ABI)"
++	depends on ARCH_SUNXI || COMPILE_TEST
++	depends on HAS_DMA && OF
++	depends on !VIDEO_SUNXI_CEDRUS
++	select SUNXI_SRAM
++	select DMA_SHARED_BUFFER
++	help
++	  Exposes the Allwinner video engine as /dev/cedar_dev with the
++	  ioctl ABI of the V853 BSP cedar_ve driver, for use with the
++	  vendor libcedarc encoder/decoder libraries (libVE,
++	  libvenc_codec, ...). Buffers are dma-bufs, e.g. from a CMA
++	  dma-buf heap.
++
++	  Conflicts with the cedrus V4L2 driver, which owns the same
++	  hardware.
+diff --git a/drivers/staging/media/sunxi/cedar/Makefile b/drivers/staging/media/sunxi/cedar/Makefile
+new file mode 100644
+index 000000000..6b4da7c1f
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedar/Makefile
+@@ -0,0 +1 @@
++obj-$(CONFIG_VIDEO_SUNXI_CEDAR) += cedar_ve.o
+diff --git a/drivers/staging/media/sunxi/cedar/cedar_ve.c b/drivers/staging/media/sunxi/cedar/cedar_ve.c
+new file mode 100644
+index 000000000..9f1a71ec6
+--- /dev/null
++++ b/drivers/staging/media/sunxi/cedar/cedar_ve.c
+@@ -0,0 +1,828 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Allwinner "cedar" video engine character device (/dev/cedar_dev).
++ *
++ * Implements the ioctl ABI of the Allwinner V853 (sun8iw21) BSP 4.9
++ * cedar_ve driver, so the vendor userspace codec libraries (libVE,
++ * libvenc_codec, ...) can drive the video engine on a mainline kernel.
++ * The engine registers are mapped into userspace and programmed there;
++ * this driver only provides power/clock/reset handling, the interrupt
++ * wait, engine locks and dma-buf -> device address translation.
++ *
++ * Only one of this driver and cedrus can own the VE.
++ *
++ * Behaviour reference: lindenis-v853-lichee-linux-4.9
++ * drivers/media/cedar-ve/cedar_ve.c (Allwinner, GPL-2.0).
++ */
++
++#include <linux/clk.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/miscdevice.h>
++#include <linux/mm.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/reset.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++#include <linux/soc/sunxi/sunxi_sram.h>
++#include <linux/uaccess.h>
++#include <linux/wait.h>
++
++/* ioctl numbers are raw values, not _IO() encoded (vendor ABI) */
++enum {
++	IOCTL_GET_ENV_INFO		= 0x101,
++	IOCTL_WAIT_VE_DE		= 0x102,
++	IOCTL_WAIT_VE_EN		= 0x103,
++	IOCTL_RESET_VE			= 0x104,
++	IOCTL_ENABLE_VE			= 0x105,
++	IOCTL_DISABLE_VE		= 0x106,
++	IOCTL_SET_VE_FREQ		= 0x107,
++
++	IOCTL_CONFIG_AVS2		= 0x200,
++	IOCTL_GETVALUE_AVS2		= 0x201,
++	IOCTL_PAUSE_AVS2		= 0x202,
++	IOCTL_START_AVS2		= 0x203,
++	IOCTL_RESET_AVS2		= 0x204,
++	IOCTL_ADJUST_AVS2		= 0x205,
++	IOCTL_ENGINE_REQ		= 0x206,
++	IOCTL_ENGINE_REL		= 0x207,
++	IOCTL_ENGINE_CHECK_DELAY	= 0x208,
++	IOCTL_GET_IC_VER		= 0x209,
++	IOCTL_ADJUST_AVS2_ABS		= 0x20a,
++	IOCTL_FLUSH_CACHE		= 0x20b,
++	IOCTL_SET_REFCOUNT		= 0x20c,
++	IOCTL_FLUSH_CACHE_ALL		= 0x20d,
++	IOCTL_TEST_VERSION		= 0x20e,
++
++	IOCTL_GET_LOCK			= 0x310,
++	IOCTL_RELEASE_LOCK		= 0x311,
++
++	IOCTL_SET_VOL			= 0x400,
++
++	IOCTL_WAIT_JPEG_DEC		= 0x500,
++	IOCTL_GET_REFCOUNT		= 0x501,
++	IOCTL_GET_IOMMU_ADDR		= 0x502,
++	IOCTL_FREE_IOMMU_ADDR		= 0x503,
++	IOCTL_SET_PROC_INFO		= 0x504,
++	IOCTL_STOP_PROC_INFO		= 0x505,
++	IOCTL_COPY_PROC_INFO		= 0x506,
++
++	IOCTL_SET_DRAM_HIGH_CHANNAL	= 0x600,
++
++	IOCTL_PROC_INFO_COPY		= 0x610,
++	IOCTL_PROC_INFO_STOP		= 0x611,
++
++	IOCTL_POWER_SETUP		= 0x700,
++	IOCTL_POWER_SHUTDOWN		= 0x701,
++
++	IOCTL_GET_CSI_ONLINE_INFO	= 0x710,
++	IOCTL_CLEAR_EN_INT_FLAG		= 0x711,
++};
++
++enum {
++	VE_INT_RESULT_TYPE_TIMEOUT	= 0,
++	VE_INT_RESULT_TYPE_NORMAL	= 1,
++	VE_INT_RESULT_TYPE_CSI_RESET	= 2,
++};
++
++#define VE_LOCK_VDEC		0x01
++#define VE_LOCK_VENC		0x02
++#define VE_LOCK_JDEC		0x04
++#define VE_LOCK_00_REG		0x08
++#define VE_LOCK_04_REG		0x10
++#define VE_NUM_LOCKS		5
++
++#define VE_CLK_LOW_WATER	100	/* MHz */
++#define VE_CLK_HIGH_WATER	900	/* MHz */
++
++/* 32-bit userspace layouts */
++struct cedar_env_info {
++	u32 phymem_start;
++	s32 phymem_total_size;
++	u32 address_macc;
++};
++
++struct cedar_iommu_param {
++	s32 fd;
++	u32 iommu_addr;
++};
++
++struct cedar_task_info {
++	s32 task_prio;
++	u32 frametime;
++	u32 total_time;
++};
++
++struct cedar_csi_online_info {
++	u32 csi_frame_start_cnt;
++	u32 csi_frame_done_cnt;
++	u32 csi_cur_frame_addr;
++	u32 csi_pre_frame_addr;
++	u32 csi_line_start_cnt;
++	u32 csi_line_done_cnt;
++};
++
++struct cedar_dev {
++	struct device *dev;
++	struct miscdevice misc;
++	void __iomem *base;
++	resource_size_t phys;
++	resource_size_t size;
++
++	struct clk *ahb_clk;
++	struct clk *mod_clk;
++	struct clk *ram_clk;
++	struct reset_control *rstc;
++
++	spinlock_t irq_lock;
++	wait_queue_head_t wq;
++	u32 de_irq_flag;
++	u32 de_irq_value;
++	u32 en_irq_flag;
++	u32 en_irq_value;
++
++	struct mutex open_lock;	/* protects users */
++	unsigned int users;
++	unsigned int engine_refs;
++
++	struct mutex locks[VE_NUM_LOCKS];
++};
++
++struct cedar_buf {
++	struct list_head list;
++	int fd;
++	struct dma_buf *dmabuf;
++	struct dma_buf_attachment *attach;
++	struct sg_table *sgt;
++	dma_addr_t addr;
++};
++
++struct cedar_file {
++	struct cedar_dev *cedar;
++	struct mutex lock;	/* protects lock_flags and bufs */
++	u32 lock_flags;
++	struct list_head bufs;
++};
++
++static int cedar_lock_index(u32 type)
++{
++	switch (type) {
++	case VE_LOCK_VDEC:	return 0;
++	case VE_LOCK_VENC:	return 1;
++	case VE_LOCK_JDEC:	return 2;
++	case VE_LOCK_00_REG:	return 3;
++	case VE_LOCK_04_REG:	return 4;
++	default:		return -EINVAL;
++	}
++}
++
++/*
++ * Same decision tree as the BSP handler (non-SUN3IW1 path): the engine
++ * selected in VE_CTRL[7:6] (ISP/AVC encoder) or VE_CTRL[3:0] (decoders)
++ * tells which status/enable registers to look at. The interrupt is
++ * acknowledged by masking it; userspace clears the status itself.
++ */
++static irqreturn_t cedar_irq(int irq, void *data)
++{
++	struct cedar_dev *cedar = data;
++	void __iomem *b = cedar->base;
++	u32 mode, status, en, isp_status = 0, isp_err_en = 0, val;
++	void __iomem *st_reg, *ctl_reg;
++	u32 en_mask;
++	bool woke = false;
++
++	mode = readl(b);
++
++	if (mode & (3 << 6)) {
++		if (mode & BIT(7)) {
++			/* AVC/JPEG encoder */
++			ctl_reg = b + 0xb00 + 0x14;
++			en = readl(ctl_reg) & 0x7;
++			status = readl(b + 0xb00 + 0x1c) & 0xf;
++			isp_err_en = (readl(b + 0xa00 + 0x08) >> 6) & 1;
++			isp_status = readl(b + 0xa00 + 0x10) & 0x10;
++			en_mask = 0x7;
++		} else {
++			/* ISP */
++			ctl_reg = b + 0xa00 + 0x08;
++			en = readl(ctl_reg) & 0x1;
++			status = readl(b + 0xa00 + 0x10) & 0x1;
++			en_mask = 0x1;
++		}
++
++		if ((status && en) || (isp_status && isp_err_en)) {
++			if (isp_status && isp_err_en) {
++				val = readl(b + 0xa00 + 0x08);
++				writel(val & ~0x40, b + 0xa00 + 0x08);
++			}
++			val = readl(ctl_reg);
++			writel(val & ~en_mask, ctl_reg);
++
++			spin_lock(&cedar->irq_lock);
++			cedar->en_irq_value = VE_INT_RESULT_TYPE_NORMAL;
++			cedar->en_irq_flag = 1;
++			spin_unlock(&cedar->irq_lock);
++			woke = true;
++		}
++	}
++
++	mode &= 0xf;
++	if (mode <= 4) {
++		switch (mode) {
++		case 0: /* MPEG1/2/4 */
++			st_reg = b + 0x100 + 0x1c;
++			ctl_reg = b + 0x100 + 0x14;
++			en_mask = 0x7c;
++			break;
++		case 1: /* H.264 */
++			st_reg = b + 0x200 + 0x28;
++			ctl_reg = b + 0x200 + 0x20;
++			en_mask = 0xf;
++			break;
++		case 2: /* VC-1 */
++			st_reg = b + 0x300 + 0x2c;
++			ctl_reg = b + 0x300 + 0x24;
++			en_mask = 0xf;
++			break;
++		case 3: /* RV */
++			st_reg = b + 0x400 + 0x1c;
++			ctl_reg = b + 0x400 + 0x14;
++			en_mask = 0xf;
++			break;
++		default: /* HEVC */
++			st_reg = b + 0x500 + 0x38;
++			ctl_reg = b + 0x500 + 0x30;
++			en_mask = 0xf;
++			break;
++		}
++
++		en = readl(ctl_reg) & en_mask;
++		status = readl(st_reg);
++		if ((status & 0xf) && en) {
++			val = readl(ctl_reg);
++			writel(val & ~en_mask, ctl_reg);
++
++			spin_lock(&cedar->irq_lock);
++			cedar->de_irq_value = 1;
++			cedar->de_irq_flag = 1;
++			spin_unlock(&cedar->irq_lock);
++			woke = true;
++		}
++	}
++
++	if (woke)
++		wake_up(&cedar->wq);
++
++	return IRQ_HANDLED;
++}
++
++static int cedar_runtime_resume(struct device *dev)
++{
++	struct cedar_dev *cedar = dev_get_drvdata(dev);
++	int ret;
++
++	ret = reset_control_deassert(cedar->rstc);
++	if (ret)
++		return ret;
++
++	ret = clk_prepare_enable(cedar->ahb_clk);
++	if (ret)
++		goto err_rst;
++	ret = clk_prepare_enable(cedar->mod_clk);
++	if (ret)
++		goto err_ahb;
++	ret = clk_prepare_enable(cedar->ram_clk);
++	if (ret)
++		goto err_mod;
++
++	return 0;
++
++err_mod:
++	clk_disable_unprepare(cedar->mod_clk);
++err_ahb:
++	clk_disable_unprepare(cedar->ahb_clk);
++err_rst:
++	reset_control_assert(cedar->rstc);
++	return ret;
++}
++
++static int cedar_runtime_suspend(struct device *dev)
++{
++	struct cedar_dev *cedar = dev_get_drvdata(dev);
++
++	clk_disable_unprepare(cedar->ram_clk);
++	clk_disable_unprepare(cedar->mod_clk);
++	clk_disable_unprepare(cedar->ahb_clk);
++	reset_control_assert(cedar->rstc);
++
++	return 0;
++}
++
++static void cedar_buf_release(struct cedar_dev *cedar, struct cedar_buf *buf)
++{
++	dma_buf_unmap_attachment_unlocked(buf->attach, buf->sgt,
++					  DMA_BIDIRECTIONAL);
++	dma_buf_detach(buf->dmabuf, buf->attach);
++	dma_buf_put(buf->dmabuf);
++	kfree(buf);
++}
++
++static int cedar_import(struct cedar_file *cf, void __user *uarg)
++{
++	struct cedar_dev *cedar = cf->cedar;
++	struct cedar_iommu_param param;
++	struct scatterlist *sg;
++	struct cedar_buf *buf;
++	dma_addr_t next;
++	unsigned int i;
++	int ret;
++
++	if (copy_from_user(&param, uarg, sizeof(param)))
++		return -EFAULT;
++
++	buf = kzalloc(sizeof(*buf), GFP_KERNEL);
++	if (!buf)
++		return -ENOMEM;
++
++	buf->fd = param.fd;
++	buf->dmabuf = dma_buf_get(param.fd);
++	if (IS_ERR(buf->dmabuf)) {
++		ret = PTR_ERR(buf->dmabuf);
++		goto err_free;
++	}
++
++	buf->attach = dma_buf_attach(buf->dmabuf, cedar->dev);
++	if (IS_ERR(buf->attach)) {
++		ret = PTR_ERR(buf->attach);
++		goto err_put;
++	}
++
++	buf->sgt = dma_buf_map_attachment_unlocked(buf->attach,
++						   DMA_BIDIRECTIONAL);
++	if (IS_ERR(buf->sgt)) {
++		ret = PTR_ERR(buf->sgt);
++		goto err_detach;
++	}
++
++	/* The engine takes a single base address: must be contiguous. */
++	buf->addr = sg_dma_address(buf->sgt->sgl);
++	next = buf->addr;
++	for_each_sgtable_dma_sg(buf->sgt, sg, i) {
++		if (sg_dma_address(sg) != next) {
++			dev_err(cedar->dev, "dma-buf fd %d is not contiguous\n",
++				param.fd);
++			ret = -EINVAL;
++			goto err_unmap;
++		}
++		next += sg_dma_len(sg);
++	}
++
++	param.iommu_addr = lower_32_bits(buf->addr);
++	if (copy_to_user(uarg, &param, sizeof(param))) {
++		ret = -EFAULT;
++		goto err_unmap;
++	}
++
++	mutex_lock(&cf->lock);
++	list_add_tail(&buf->list, &cf->bufs);
++	mutex_unlock(&cf->lock);
++
++	return 0;
++
++err_unmap:
++	dma_buf_unmap_attachment_unlocked(buf->attach, buf->sgt,
++					  DMA_BIDIRECTIONAL);
++err_detach:
++	dma_buf_detach(buf->dmabuf, buf->attach);
++err_put:
++	dma_buf_put(buf->dmabuf);
++err_free:
++	kfree(buf);
++	return ret;
++}
++
++static int cedar_unimport(struct cedar_file *cf, void __user *uarg)
++{
++	struct cedar_iommu_param param;
++	struct cedar_buf *buf, *found = NULL;
++
++	if (copy_from_user(&param, uarg, sizeof(param)))
++		return -EFAULT;
++
++	mutex_lock(&cf->lock);
++	list_for_each_entry(buf, &cf->bufs, list) {
++		if (buf->fd == param.fd) {
++			list_del(&buf->list);
++			found = buf;
++			break;
++		}
++	}
++	mutex_unlock(&cf->lock);
++
++	if (!found)
++		return -EINVAL;
++
++	cedar_buf_release(cf->cedar, found);
++	return 0;
++}
++
++static long cedar_wait(struct cedar_dev *cedar, u32 *flag, u32 *value,
++		       unsigned long arg, bool clear_value)
++{
++	long timeout = (long)arg * HZ;
++	unsigned long flags;
++	u32 ret;
++
++	if (timeout <= 0)
++		timeout = 1;
++
++	wait_event_timeout(cedar->wq, READ_ONCE(*flag), timeout);
++
++	spin_lock_irqsave(&cedar->irq_lock, flags);
++	ret = *value;
++	*flag = 0;
++	if (clear_value)
++		*value = VE_INT_RESULT_TYPE_TIMEOUT;
++	spin_unlock_irqrestore(&cedar->irq_lock, flags);
++
++	return ret;
++}
++
++static long cedar_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
++{
++	struct cedar_file *cf = filp->private_data;
++	struct cedar_dev *cedar = cf->cedar;
++	void __user *uarg = (void __user *)arg;
++	unsigned long flags;
++	int idx;
++
++	switch (cmd) {
++	case IOCTL_GET_ENV_INFO: {
++		/* address_macc 0: libVE mmaps /dev/cedar_dev at offset 0 */
++		struct cedar_env_info env = {};
++
++		if (copy_to_user(uarg, &env, sizeof(env)))
++			return -EFAULT;
++		return 0;
++	}
++
++	case IOCTL_WAIT_VE_DE:
++		spin_lock_irqsave(&cedar->irq_lock, flags);
++		cedar->de_irq_value = cedar->de_irq_flag ? 1 : 0;
++		spin_unlock_irqrestore(&cedar->irq_lock, flags);
++		return cedar_wait(cedar, &cedar->de_irq_flag,
++				  &cedar->de_irq_value, arg, false);
++
++	case IOCTL_WAIT_VE_EN:
++		return cedar_wait(cedar, &cedar->en_irq_flag,
++				  &cedar->en_irq_value, arg, true);
++
++	case IOCTL_CLEAR_EN_INT_FLAG:
++		spin_lock_irqsave(&cedar->irq_lock, flags);
++		cedar->en_irq_flag = 0;
++		cedar->en_irq_value = VE_INT_RESULT_TYPE_TIMEOUT;
++		spin_unlock_irqrestore(&cedar->irq_lock, flags);
++		return 0;
++
++	case IOCTL_RESET_VE:
++		reset_control_assert(cedar->rstc);
++		reset_control_deassert(cedar->rstc);
++		return 0;
++
++	case IOCTL_ENABLE_VE:
++	case IOCTL_DISABLE_VE:
++		/* clocks are on while the device is open */
++		return 0;
++
++	case IOCTL_SET_VE_FREQ: {
++		long mhz = (long)arg;
++
++		if (mhz >= VE_CLK_LOW_WATER && mhz <= VE_CLK_HIGH_WATER &&
++		    clk_set_rate(cedar->mod_clk, mhz * 1000000))
++			dev_warn(cedar->dev, "failed to set VE clock to %ld MHz\n",
++				 mhz);
++		dev_dbg(cedar->dev, "VE clock %lu Hz\n",
++			clk_get_rate(cedar->mod_clk));
++		return 0;
++	}
++
++	case IOCTL_ENGINE_REQ:
++		mutex_lock(&cedar->open_lock);
++		cedar->engine_refs++;
++		mutex_unlock(&cedar->open_lock);
++		return 0;
++
++	case IOCTL_ENGINE_REL:
++		mutex_lock(&cedar->open_lock);
++		if (cedar->engine_refs)
++			cedar->engine_refs--;
++		mutex_unlock(&cedar->open_lock);
++		return 0;
++
++	case IOCTL_ENGINE_CHECK_DELAY: {
++		struct cedar_task_info ti;
++
++		if (copy_from_user(&ti, uarg, sizeof(ti)))
++			return -EFAULT;
++		ti.total_time = 0;
++		ti.frametime = 0;
++		if (copy_to_user(uarg, &ti, sizeof(ti)))
++			return -EFAULT;
++		return 0;
++	}
++
++	case IOCTL_GET_IC_VER:
++		return 0;
++
++	case IOCTL_GET_REFCOUNT:
++		return cedar->engine_refs;
++
++	case IOCTL_GET_LOCK:
++		idx = cedar_lock_index(arg);
++		if (idx < 0)
++			return idx;
++		if (mutex_lock_interruptible(&cedar->locks[idx]))
++			return -ERESTARTSYS;
++		mutex_lock(&cf->lock);
++		cf->lock_flags |= arg;
++		mutex_unlock(&cf->lock);
++		return 0;
++
++	case IOCTL_RELEASE_LOCK:
++		idx = cedar_lock_index(arg);
++		if (idx < 0)
++			return idx;
++		mutex_lock(&cf->lock);
++		if (!(cf->lock_flags & arg)) {
++			mutex_unlock(&cf->lock);
++			return -EINVAL;
++		}
++		cf->lock_flags &= ~arg;
++		mutex_unlock(&cf->lock);
++		mutex_unlock(&cedar->locks[idx]);
++		return 0;
++
++	case IOCTL_GET_IOMMU_ADDR:
++		return cedar_import(cf, uarg);
++
++	case IOCTL_FREE_IOMMU_ADDR:
++		return cedar_unimport(cf, uarg);
++
++	case IOCTL_GET_CSI_ONLINE_INFO: {
++		/* CSI->VE online mode is not supported */
++		struct cedar_csi_online_info info = {};
++
++		if (copy_to_user(uarg, &info, sizeof(info)))
++			return -EFAULT;
++		return 0;
++	}
++
++	case IOCTL_SET_REFCOUNT:
++	case IOCTL_SET_VOL:
++	case IOCTL_SET_PROC_INFO:
++	case IOCTL_STOP_PROC_INFO:
++	case IOCTL_COPY_PROC_INFO:
++	case IOCTL_PROC_INFO_COPY:
++	case IOCTL_PROC_INFO_STOP:
++	case IOCTL_SET_DRAM_HIGH_CHANNAL:
++	case IOCTL_POWER_SETUP:
++	case IOCTL_POWER_SHUTDOWN:
++	case IOCTL_CONFIG_AVS2:
++	case IOCTL_GETVALUE_AVS2:
++	case IOCTL_PAUSE_AVS2:
++	case IOCTL_START_AVS2:
++	case IOCTL_RESET_AVS2:
++	case IOCTL_ADJUST_AVS2:
++	case IOCTL_ADJUST_AVS2_ABS:
++		return 0;
++
++	default:
++		dev_dbg(cedar->dev, "unsupported ioctl 0x%x\n", cmd);
++		return -ENOTTY;
++	}
++}
++
++static int cedar_open(struct inode *inode, struct file *filp)
++{
++	struct cedar_dev *cedar = container_of(filp->private_data,
++					       struct cedar_dev, misc);
++	struct cedar_file *cf;
++	int ret = 0;
++
++	cf = kzalloc(sizeof(*cf), GFP_KERNEL);
++	if (!cf)
++		return -ENOMEM;
++
++	cf->cedar = cedar;
++	mutex_init(&cf->lock);
++	INIT_LIST_HEAD(&cf->bufs);
++
++	mutex_lock(&cedar->open_lock);
++	if (cedar->users == 0) {
++		ret = pm_runtime_resume_and_get(cedar->dev);
++		if (!ret) {
++			cedar->de_irq_flag = 0;
++			cedar->en_irq_flag = 0;
++		}
++	}
++	if (!ret)
++		cedar->users++;
++	mutex_unlock(&cedar->open_lock);
++
++	if (ret) {
++		kfree(cf);
++		return ret;
++	}
++
++	filp->private_data = cf;
++	return nonseekable_open(inode, filp);
++}
++
++static int cedar_release(struct inode *inode, struct file *filp)
++{
++	struct cedar_file *cf = filp->private_data;
++	struct cedar_dev *cedar = cf->cedar;
++	struct cedar_buf *buf, *tmp;
++	int i;
++
++	list_for_each_entry_safe(buf, tmp, &cf->bufs, list) {
++		list_del(&buf->list);
++		cedar_buf_release(cedar, buf);
++	}
++
++	for (i = 0; i < VE_NUM_LOCKS; i++) {
++		if (cf->lock_flags & BIT(i)) {
++			dev_warn(cedar->dev, "releasing lost lock 0x%lx\n",
++				 BIT(i));
++			mutex_unlock(&cedar->locks[i]);
++		}
++	}
++
++	mutex_lock(&cedar->open_lock);
++	if (--cedar->users == 0) {
++		cedar->engine_refs = 0;
++		/* wake anyone still sleeping */
++		cedar->de_irq_flag = 1;
++		cedar->en_irq_flag = 1;
++		wake_up(&cedar->wq);
++		pm_runtime_put(cedar->dev);
++	}
++	mutex_unlock(&cedar->open_lock);
++
++	mutex_destroy(&cf->lock);
++	kfree(cf);
++	return 0;
++}
++
++static int cedar_mmap(struct file *filp, struct vm_area_struct *vma)
++{
++	struct cedar_file *cf = filp->private_data;
++	struct cedar_dev *cedar = cf->cedar;
++	unsigned long len = vma->vm_end - vma->vm_start;
++
++	/* Only the VE register window; the offset is ignored (vendor ABI). */
++	if (len > PAGE_ALIGN(cedar->size))
++		return -EINVAL;
++
++	vm_flags_set(vma, VM_IO | VM_DONTEXPAND | VM_DONTDUMP);
++	vma->vm_page_prot = pgprot_noncached(vma->vm_page_prot);
++
++	return io_remap_pfn_range(vma, vma->vm_start,
++				  cedar->phys >> PAGE_SHIFT, len,
++				  vma->vm_page_prot);
++}
++
++static const struct file_operations cedar_fops = {
++	.owner		= THIS_MODULE,
++	.open		= cedar_open,
++	.release	= cedar_release,
++	.unlocked_ioctl	= cedar_ioctl,
++	.mmap		= cedar_mmap,
++};
++
++static int cedar_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct cedar_dev *cedar;
++	struct resource *res;
++	int irq, ret, i;
++
++	cedar = devm_kzalloc(dev, sizeof(*cedar), GFP_KERNEL);
++	if (!cedar)
++		return -ENOMEM;
++
++	cedar->dev = dev;
++	platform_set_drvdata(pdev, cedar);
++	spin_lock_init(&cedar->irq_lock);
++	init_waitqueue_head(&cedar->wq);
++	mutex_init(&cedar->open_lock);
++	for (i = 0; i < VE_NUM_LOCKS; i++)
++		mutex_init(&cedar->locks[i]);
++
++	cedar->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
++	if (IS_ERR(cedar->base))
++		return PTR_ERR(cedar->base);
++	cedar->phys = res->start;
++	cedar->size = resource_size(res);
++
++	cedar->ahb_clk = devm_clk_get(dev, "ahb");
++	if (IS_ERR(cedar->ahb_clk))
++		return dev_err_probe(dev, PTR_ERR(cedar->ahb_clk), "ahb clock\n");
++	cedar->mod_clk = devm_clk_get(dev, "mod");
++	if (IS_ERR(cedar->mod_clk))
++		return dev_err_probe(dev, PTR_ERR(cedar->mod_clk), "mod clock\n");
++	cedar->ram_clk = devm_clk_get(dev, "ram");
++	if (IS_ERR(cedar->ram_clk))
++		return dev_err_probe(dev, PTR_ERR(cedar->ram_clk), "ram clock\n");
++	cedar->rstc = devm_reset_control_get_exclusive(dev, NULL);
++	if (IS_ERR(cedar->rstc))
++		return dev_err_probe(dev, PTR_ERR(cedar->rstc), "reset\n");
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq < 0)
++		return irq;
++	ret = devm_request_irq(dev, irq, cedar_irq, 0, dev_name(dev), cedar);
++	if (ret)
++		return ret;
++
++	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
++	if (ret)
++		return ret;
++
++	ret = of_reserved_mem_device_init(dev);
++	if (ret && ret != -ENODEV)
++		return dev_err_probe(dev, ret, "reserved memory\n");
++
++	ret = sunxi_sram_claim(dev);
++	if (ret) {
++		dev_err(dev, "failed to claim SRAM\n");
++		goto err_mem;
++	}
++
++	if (of_device_is_compatible(dev->of_node,
++				    "allwinner,sun8i-v853-video-engine"))
++		clk_set_rate(cedar->mod_clk, 300000000);
++
++	pm_runtime_enable(dev);
++
++	cedar->misc.minor = MISC_DYNAMIC_MINOR;
++	cedar->misc.name = "cedar_dev";
++	cedar->misc.fops = &cedar_fops;
++	cedar->misc.parent = dev;
++	ret = misc_register(&cedar->misc);
++	if (ret)
++		goto err_pm;
++
++	dev_info(dev, "cedar_dev at %pa, %lu Hz\n", &cedar->phys,
++		 clk_get_rate(cedar->mod_clk));
++	return 0;
++
++err_pm:
++	pm_runtime_disable(dev);
++	sunxi_sram_release(dev);
++err_mem:
++	of_reserved_mem_device_release(dev);
++	return ret;
++}
++
++static void cedar_remove(struct platform_device *pdev)
++{
++	struct cedar_dev *cedar = platform_get_drvdata(pdev);
++
++	misc_deregister(&cedar->misc);
++	pm_runtime_disable(&pdev->dev);
++	sunxi_sram_release(&pdev->dev);
++	of_reserved_mem_device_release(&pdev->dev);
++}
++
++static const struct dev_pm_ops cedar_pm_ops = {
++	SET_RUNTIME_PM_OPS(cedar_runtime_suspend, cedar_runtime_resume, NULL)
++};
++
++static const struct of_device_id cedar_of_match[] = {
++	{ .compatible = "allwinner,sun8i-v853-video-engine" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, cedar_of_match);
++
++static struct platform_driver cedar_driver = {
++	.probe	= cedar_probe,
++	.remove	= cedar_remove,
++	.driver	= {
++		.name		= "sunxi-cedar",
++		.of_match_table	= cedar_of_match,
++		.pm		= &cedar_pm_ops,
++	},
++};
++module_platform_driver(cedar_driver);
++
++MODULE_IMPORT_NS("DMA_BUF");
++MODULE_DESCRIPTION("Allwinner cedar video engine (vendor ABI) driver");
++MODULE_LICENSE("GPL");
