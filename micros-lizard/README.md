@@ -99,6 +99,43 @@ writes each profile's command line into the DTB with `fdtput`; setting
 - LVGL uses libc malloc: software rotation needs a second draw-buffer-sized
   allocation that does not fit LVGL's built-in 256 KB pool (segfault).
 
+## Camera and video encoder
+
+Mainline has neither a V853 camera driver nor a VE encoder, so both are
+added here (`linux/0008`–`0010`). They are written from the V853 BSP 4.9
+sources (lindenis-v853-lichee-linux-4.9).
+
+**Camera (raw only, no ISP).** `linux/0010` adds a small V4L2 capture driver
+(`sun8i-v853-csi`). The path is MIPI CSI-2 D-PHY A (2 lanes) → parser 0 →
+DMA 0 → `/dev/video0`. As in the vendor driver for raw formats, the ISP and
+scaler stay off. `linux/0009` adds a GC2053 sensor driver (1920x1080@30,
+SRGGB10, with exposure, analogue gain, vblank and flip controls). Frames
+are `SRGGB10`, one sample per 16-bit word, 3840 bytes per line. There is
+no hardware 3A or demosaic. `lizard-cam` (`camera/`) subtracts the black
+level (`-k`, default 64), does grey-world white balance, a simple
+auto-exposure loop and a 2x2-binning debayer (about 2 fps at 1080p on the
+CPU). The camera FPC (FPC1, 24 pin) only works one way round: if the GC2053
+does not answer on I2C (`-ENXIO` at probe), flip the cable.
+
+```sh
+lizard-cam -n 60 -a -p /tmp/snap.ppm        # stats per frame, 480x270 PPM
+v4l2-ctl -d /dev/video0 -c exposure=800,analogue_gain=256
+```
+
+**Encoder.** `linux/0008` adds `/dev/cedar_dev`, the V853 BSP cedar_ve ioctl
+ABI. The vendor's encoder libraries (`libVE.so`, `libvenc_codec.so`,
+prebuilt for glibc armhf, from TinyVision's eyesee-mpp libcedarc) run
+unmodified on top of it. Their open glue is rebuilt in `cedarc/`, with the
+ION allocator replaced by a dma-buf CMA heap allocator
+(`cedarc/dmaheapAlloc.c`). The cedar driver and cedrus (the mainline V4L2
+decoder) both want the VE, so cedrus is disabled. CMA is 32 MB.
+
+```sh
+cedar-venc -W 1280 -H 720 -n 90 -o /tmp/test.h264            # test pattern
+cedar-venc -c jpeg -W 1280 -H 720 -n 1 -o /tmp/test.jpg
+lizard-cam -n 300 -a -o - | cedar-venc -i - -W 960 -H 540 -n 300 -o /tmp/cam.h264
+```
+
 ## Known MicrOS issues
 
 Found while building the release profile; worked around here unless noted.

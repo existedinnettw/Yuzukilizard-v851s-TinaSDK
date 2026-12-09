@@ -31,6 +31,8 @@
     inherit (debug) pkgs;
 
     linux-lizard = pkgs.callPackage ./linux {};
+    cedarc = pkgs.callPackage ./cedarc {};
+    lizard-cam = pkgs.callPackage ./camera {};
 
     # Kernel artefacts the *vendor* U-Boot 2018 can boot (it has fatload +
     # bootm, but no ext4load/bootz): zImage with the board DTB appended
@@ -184,7 +186,7 @@
       rootfs-release = releaseRootfs;
       bootFiles = bootFiles-debug;
       sdImage = sdImage-debug;
-      inherit linux-lizard bootFiles-debug bootFiles-release sdImage-debug sdImage-release;
+      inherit linux-lizard cedarc lizard-cam bootFiles-debug bootFiles-release sdImage-debug sdImage-release;
     };
   };
 }

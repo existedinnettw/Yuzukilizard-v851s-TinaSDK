@@ -14,6 +14,9 @@ in {
   # Rust init panics (exit 101) on every boot after the first.
   boot.init.stage2Path = "/run/booted-system/sw/bin:${pkgs.busybox}/bin";
 
+  # Allwinner VE encoder blobs (cedarc/).
+  nixpkgs.config.allowUnfreePredicate = pkg: lib.getName pkg == "cedarc-v853";
+
   # nixpkgs cross bug: skarnet configure runs a bare `pkg-config` that is not
   # in nativeBuildInputs. Provide the target-prefixed wrapper.
   nixpkgs.overlays = [

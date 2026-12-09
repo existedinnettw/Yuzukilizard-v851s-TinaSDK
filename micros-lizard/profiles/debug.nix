@@ -23,5 +23,9 @@
     lvgl-demo
     # dump display/DSI/I2C registers for comparison with the vendor kernel
     (pkgs.writeShellScriptBin "lizard-regdump" (builtins.readFile ../lizard-regdump.sh))
+    # camera (raw capture + debayer) and the VE hardware encoder
+    (pkgs.callPackage ../camera {})
+    (pkgs.callPackage ../cedarc {})
+    (pkgs.v4l-utils.override { withGUI = false; })
   ];
 }
