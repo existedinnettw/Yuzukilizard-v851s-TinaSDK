@@ -1,4 +1,4 @@
-From 7cfbd0d3eee6edb7008fd81af961643e1d783318 Mon Sep 17 00:00:00 2001
+From 34eb88d6ec2416399cdfd0c8763f9513dc23b53a Mon Sep 17 00:00:00 2001
 From: existedinnettw <ben.sung@hyarks.com>
 Date: Wed, 9 Dec 2026 01:23:02 +0800
 Subject: [PATCH 10/10] media: sunxi: add V853 CSI raw capture driver; DT for the
@@ -11,8 +11,8 @@ Subject: [PATCH 10/10] media: sunxi: add V853 CSI raw capture driver; DT for the
  drivers/media/platform/sunxi/Makefile         |    1 +
  .../platform/sunxi/sun8i-v853-csi/Kconfig     |   14 +
  .../platform/sunxi/sun8i-v853-csi/Makefile    |    1 +
- .../sunxi/sun8i-v853-csi/sun8i_v853_csi.c     | 1041 +++++++++++++++++
- 7 files changed, 1135 insertions(+)
+ .../sunxi/sun8i-v853-csi/sun8i_v853_csi.c     | 1049 +++++++++++++++++
+ 7 files changed, 1143 insertions(+)
  create mode 100644 drivers/media/platform/sunxi/sun8i-v853-csi/Kconfig
  create mode 100644 drivers/media/platform/sunxi/sun8i-v853-csi/Makefile
  create mode 100644 drivers/media/platform/sunxi/sun8i-v853-csi/sun8i_v853_csi.c
@@ -178,10 +178,10 @@ index 000000000..a9b3e706c
 +obj-$(CONFIG_VIDEO_SUN8I_V853_CSI) += sun8i_v853_csi.o
 diff --git a/drivers/media/platform/sunxi/sun8i-v853-csi/sun8i_v853_csi.c b/drivers/media/platform/sunxi/sun8i-v853-csi/sun8i_v853_csi.c
 new file mode 100644
-index 000000000..b2752355b
+index 000000000..2f7f1a829
 --- /dev/null
 +++ b/drivers/media/platform/sunxi/sun8i-v853-csi/sun8i_v853_csi.c
-@@ -0,0 +1,1041 @@
+@@ -0,0 +1,1049 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Allwinner V853 / V851s (sun8iw21) camera subsystem: minimal raw capture.
@@ -1123,6 +1123,14 @@ index 000000000..b2752355b
 +	q->mem_ops = &vb2_dma_contig_memops;
 +	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
 +	q->min_queued_buffers = 2;
++	/*
++	 * Let userspace ask for cached (non-coherent) MMAP buffers with
++	 * V4L2_MEMORY_FLAG_NON_COHERENT: the default coherent buffers are
++	 * mapped uncached on ARMv7, which makes CPU processing of raw frames
++	 * (software debayer) an order of magnitude slower. vb2 does the
++	 * cache maintenance on QBUF/DQBUF.
++	 */
++	q->allow_cache_hints = 1;
 +	q->lock = &csi->lock;
 +	q->dev = dev;
 +	ret = vb2_queue_init(q);
