@@ -2,9 +2,9 @@
 # shell on the serial console. No PAM,
 # no setuid wrappers, no syslog/chrony/networking, and a minimal PATH
 # (busybox + runit). The root filesystem is a read-only xz squashfs with a
-# tmpfs overlay on top (see flake.nix), so nothing is ever written to the
-# TF card and power loss cannot corrupt it. Changes made at runtime are lost
-# on reboot.
+# tmpfs overlay on top (see flake.nix), so power loss cannot corrupt it and
+# changes made there are lost on reboot. Data to keep goes to /data (ext4,
+# checked at boot), written with atomic-write. See docs/power-loss.md.
 {config, lib, pkgs, lvgl-demo, ...}: let
   serviceOff = {
     enable = lib.mkForce false;
@@ -75,6 +75,6 @@ in {
   # dhcpcd, ifupdown, fuse, dosfstools, ...) with what services need.
   # runit-compat/runit come from the init backend.
   environment.systemPackages = lib.mkForce (
-    [pkgs.busybox lvgl-demo] ++ config.boot.init.currentBackend.requiredPackages
+    [pkgs.busybox lvgl-demo (pkgs.callPackage ../atomic-write {})] ++ config.boot.init.currentBackend.requiredPackages
   );
 }

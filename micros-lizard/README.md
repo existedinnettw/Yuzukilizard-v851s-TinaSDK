@@ -8,7 +8,7 @@ from the TF card's FAT partition; NAND is left untouched.
 
 | | debug | release |
 |---|---|---|
-| root fs | ext4, read-write | xz squashfs, read-only, tmpfs overlay |
+| root fs | ext4, read-write | xz squashfs, read-only, tmpfs overlay; ext4 `/data` |
 | login | MicrOS getty (shadow login + PAM) | busybox getty + login |
 | userland | coreutils, util-linux, procps, ... | busybox, runit, the app |
 | services | getty, syslog, chrony, networking, setuid wrappers, lvgl-demo | console, mdevd, lvgl-demo |
@@ -58,9 +58,15 @@ Unsuffixed `sdImage`/`rootfs`/`bootFiles`/`toplevel` are the debug ones.
 ### Release details
 
 - **Read-only root.** `/sbin/init` is a small busybox script: it mounts a
-  tmpfs on `/.rw`, overlays it on the squashfs, moves `/dev`, `pivot_root`s
-  (old root on `/.ro`) and execs MicrOS stage 2. Nothing is written to the
-  card; runtime changes are lost on reboot. Needs `CONFIG_OVERLAY_FS=y`.
+  tmpfs on `/.rw` (4 MiB cap, ~200 KB used), overlays it on the squashfs,
+  mounts size-capped tmpfs on `/tmp` (8 MiB) and `/var/log` (1 MiB), checks
+  and mounts `/data`, moves `/dev`, `pivot_root`s (old root on `/.ro`) and
+  execs MicrOS stage 2. Runtime changes outside `/data` are lost on reboot.
+  Needs `CONFIG_OVERLAY_FS=y`.
+- **`/data`** is p3, ext4 with a journal (64 MiB in the image), the only
+  place written on the card. `e2fsck -p` runs before every mount. Replace
+  files with `atomic-write FILE < data` (write, fsync, rename, fsync dir).
+  Why and how: [docs/power-loss.md](docs/power-loss.md).
 - **Pruning.** The store is copied into the image and docs, headers, static
   libraries, glibc locale sources/translations/gconv modules and the gcc
   sanitizer runtimes are deleted (glibc alone goes from 30 MB to ~1 MB).
@@ -195,3 +201,40 @@ Found while building the release profile; worked around here unless noted.
 5. Harmless warnings on every boot without an initrd:
    `no --early-mount-script` and `stdio capture unavailable` (no `/bin/sh`
    before activation).
+6. **The runit shutdown script (stage 3) does not work with busybox.** Not
+   fixed. On every `reboot`/`poweroff` the console shows:
+
+   ```
+   Sending TERM signal to processes...
+   pkill: invalid number '0,1'
+   Sending KILL signal to processes...
+   pkill: invalid number '0,1'
+   Unmounting filesystems, disabling swap...
+   umount: can't remount overlay read-only
+   umount: devtmpfs busy - remounted read-only
+   Remounting rootfs read-only...
+   mount: can't read '/proc/mounts': No such file or directory
+   ```
+
+   The script is the `shutdown` default in
+   `init-systems/runit/backend.nix`:
+   - `pkill -TERM -v -s 0,1` is procps syntax (a list of session IDs);
+     busybox `pkill -s` takes one number, so it fails and **no process gets
+     TERM or KILL**. Only processes stopped by `sv force-stop` (the runit
+     services) end; anything started from a shell keeps running.
+   - `umount -r -a -t nosysfs,noproc,nodevtmpfs,notmpfs` is meant to skip
+     those types, but `/proc` is gone afterwards (the following `mount`
+     cannot read `/proc/mounts`), so the type filter does not work as
+     intended with busybox. The overlay root cannot be unmounted or
+     remounted read-only (expected; it is in RAM anyway).
+   - As a result, `/data` is unmounted only if nothing still has a file open
+     on it. A process killed by the reset can leave `/data` mounted.
+
+   Effect on the release image: nothing is lost. `/data` is ext4 with a
+   journal and `e2fsck -p` runs at every boot, so an unclean `/data` is
+   handled like a power cut (tested: `data: recovering journal`, then
+   `clean`). Still, data an application has not `fsync()`ed can be lost
+   on a plain `reboot`. Fix in MicrOS: kill with
+   `kill -TERM -1` / `kill -KILL -1` (all processes except PID 1 and the
+   caller), unmount real filesystems explicitly in reverse mount order
+   (read from `/proc/mounts` before anything is unmounted), then `sync`.

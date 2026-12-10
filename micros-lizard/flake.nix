@@ -8,7 +8,8 @@
 
   # Two profiles share the kernel and the common configuration:
   #   debug   - ext4 rw root, root shell on ttyS0, full userland (bring-up)
-  #   release - xz squashfs ro root + tmpfs overlay, runs the app only
+  #   release - xz squashfs ro root + tmpfs overlay + ext4 /data, runs the
+  #             app only (docs/power-loss.md)
   # Outputs: sdImage-{debug,release}, bootFiles-{debug,release},
   #          rootfs-{debug,release}, toplevel-{debug,release}.
   # sdImage/rootfs/bootFiles/toplevel without suffix are the debug ones.
@@ -33,6 +34,7 @@
     linux-lizard = pkgs.callPackage ./linux {};
     cedarc = pkgs.callPackage ./cedarc {};
     lizard-cam = pkgs.callPackage ./camera {};
+    atomic-write = pkgs.callPackage ./atomic-write {};
 
     # Kernel artefacts the *vendor* U-Boot 2018 can boot (it has fatload +
     # bootm, but no ext4load/bootz): zImage with the board DTB appended
@@ -87,16 +89,52 @@
     # root, pivot into it and hand off to MicrOS stage 2 (which expects a
     # writable /etc, /var, /root, ...). /dev (devtmpfs, mounted by the
     # kernel) is moved across. The old root stays mounted on /.ro.
+    # See docs/power-loss.md for the layout and the reasons.
+    #
+    # tmpfs only uses RAM for what is written: the overlay holds ~200 KB
+    # after boot (/etc, passwd, ...). Every tmpfs has a size cap so a
+    # runaway writer fills its own mount, not the RAM:
+    #   overlay upper 4 MiB, /tmp 8 MiB, /var/log 1 MiB.
+    # /data is the only writable place on the card (p3, ext4 + journal),
+    # checked with e2fsck before it is mounted.
+    e2fsck = "${release.pkgs.e2fsprogs.bin}/bin/e2fsck";
+    # No RTC battery: the clock starts at 1970 after power loss, so the
+    # superblock's last mount time is "in the future". Do not treat that as
+    # an error (it would force a full check on every boot).
+    e2fsckConf = pkgs.writeText "e2fsck.conf" ''
+      [options]
+        broken_system_clock = 1
+    '';
     overlayInit = pkgs.writeTextFile {
       name = "lizard-overlay-init";
       executable = true;
       text = ''
         #!${rbusybox}/bin/ash
         PATH=${rbusybox}/bin
-        mount -t tmpfs -o mode=0755,size=25% tmpfs /.rw
+        mount -t tmpfs -o mode=0755,size=4m tmpfs /.rw
         mkdir -p /.rw/upper /.rw/work /.rw/root
         mount -t overlay overlay \
           -o lowerdir=/,upperdir=/.rw/upper,workdir=/.rw/work /.rw/root
+        mount -t tmpfs -o mode=1777,nosuid,nodev,size=8m tmpfs /.rw/root/tmp
+        mount -t tmpfs -o mode=0755,nosuid,nodev,noexec,size=1m tmpfs /.rw/root/var/log
+
+        data=/dev/mmcblk0p3
+        if [ -b $data ]; then
+          export E2FSCK_CONFIG=${e2fsckConf}
+          mount -t proc proc /proc  # e2fsck reads /proc/mounts
+          ${e2fsck} -p $data
+          rc=$?
+          if [ $rc -ge 4 ]; then
+            echo "data: e2fsck -p failed ($rc), running e2fsck -fy"
+            ${e2fsck} -fy $data
+            rc=$?
+          fi
+          umount /proc
+          if [ $rc -ge 4 ] || ! mount -t ext4 -o noatime,errors=remount-ro $data /.rw/root/data; then
+            echo "data: $data not mounted (e2fsck $rc); /data is in RAM this boot"
+          fi
+        fi
+
         mount --move /dev /.rw/root/dev
         cd /.rw/root
         pivot_root . .ro
@@ -139,7 +177,7 @@
       xargs -I{} cp -a {} nix/store/ < $closure/store-paths
       ${pruneStore}
       rm needed have
-      mkdir -p sbin etc dev proc sys run tmp .rw .ro
+      mkdir -p sbin etc dev proc sys run tmp var/log data .rw .ro
       ln -s ${overlayInit} sbin/init
       echo ${releaseToplevel} > etc/micros-toplevel
       cd ..
@@ -147,32 +185,47 @@
         -all-root -no-xattrs -noappend -no-progress
     '';
 
-    # MBR: p1 FAT (kernel) at 32 MiB, p2 MicrOS root.
+    # MBR: p1 FAT (kernel) at 32 MiB, p2 MicrOS root, and with dataMiB > 0
+    # p3 ext4 "data" (empty, with journal) for /data.
     # The 32 MiB gap leaves room for Allwinner boot0/U-Boot should the card
-    # ever be made bootable on its own.
-    mkSdImage = name: bootFiles: bootFileNames: rootfs: bootMiB:
+    # ever be made bootable on its own. Partitions start on MiB boundaries.
+    mkSdImage = name: bootFiles: bootFileNames: rootfs: bootMiB: dataMiB:
       pkgs.buildPackages.runCommand "micros-lizard-${name}-sd.img" {
-        nativeBuildInputs = with pkgs.buildPackages; [util-linux dosfstools mtools];
+        nativeBuildInputs = with pkgs.buildPackages; [util-linux dosfstools mtools e2fsprogs];
       } ''
-        fsSize=$(stat -c %s ${rootfs})
-        truncate -s $(( (32 + ${toString bootMiB}) * 1024 * 1024 + fsSize )) $out
-        echo "label: dos
-        start=65536, size=$((${toString bootMiB} * 2048)), type=c
-        start=$((65536 + ${toString bootMiB} * 2048)), type=83" | sfdisk $out
+        bootMiB=${toString bootMiB} dataMiB=${toString dataMiB}
+        rootMiB=$(( ($(stat -c %s ${rootfs}) + 1048575) / 1048576 ))
+        rootStart=$((32 + bootMiB)) dataStart=$((32 + bootMiB + rootMiB))
+        truncate -s $(( (dataStart + dataMiB) * 1048576 )) $out
+        {
+          echo "label: dos"
+          echo "start=65536, size=$((bootMiB * 2048)), type=c"
+          echo "start=$((rootStart * 2048)), size=$((rootMiB * 2048)), type=83"
+          [ $dataMiB = 0 ] || echo "start=$((dataStart * 2048)), size=$((dataMiB * 2048)), type=83"
+        } | sfdisk $out
 
-        truncate -s $((${toString bootMiB} * 1024 * 1024)) boot.vfat
+        truncate -s $((bootMiB * 1048576)) boot.vfat
         mkfs.vfat -n LIZBOOT boot.vfat
         mcopy -i boot.vfat ${bootFileNames} ::/
         dd if=boot.vfat of=$out bs=1M seek=32 conv=notrunc
-        dd if=${rootfs} of=$out bs=1M seek=$((32 + ${toString bootMiB})) conv=notrunc,sparse
+        dd if=${rootfs} of=$out bs=1M seek=$rootStart conv=notrunc,sparse
+        if [ $dataMiB != 0 ]; then
+          # 4 KiB blocks (mke2fs would pick 1 KiB for a small fs), owned by
+          # root rather than the build user.
+          truncate -s $((dataMiB * 1048576)) data.ext4
+          mkfs.ext4 -q -F -L data -b 4096 -E root_owner=0:0 data.ext4
+          dd if=data.ext4 of=$out bs=1M seek=$dataStart conv=notrunc,sparse
+        fi
       '';
 
     bootFiles-debug = mkBootFiles "debug" debugCmdline;
     bootFiles-release = mkBootFiles "release" releaseCmdline;
-    sdImage-debug = mkSdImage "debug" bootFiles-debug "${bootFiles-debug}/*" debugRootfs 64;
+    sdImage-debug = mkSdImage "debug" bootFiles-debug "${bootFiles-debug}/*" debugRootfs 64 0;
     # Only boot.img (~6 MiB) + README; 16 MiB is a comfortable FAT16.
+    # /data starts at 64 MiB; grow it to the card size with
+    # `sfdisk -N 3 /dev/sdX <<< ",+"` and `resize2fs /dev/sdX3` on a PC.
     sdImage-release = mkSdImage "release" bootFiles-release
-      "${bootFiles-release}/boot.img ${bootFiles-release}/README.txt" releaseRootfs 16;
+      "${bootFiles-release}/boot.img ${bootFiles-release}/README.txt" releaseRootfs 16 64;
   in {
     system = debug;
     inherit release;
@@ -186,7 +239,7 @@
       rootfs-release = releaseRootfs;
       bootFiles = bootFiles-debug;
       sdImage = sdImage-debug;
-      inherit linux-lizard cedarc lizard-cam bootFiles-debug bootFiles-release sdImage-debug sdImage-release;
+      inherit linux-lizard cedarc lizard-cam atomic-write bootFiles-debug bootFiles-release sdImage-debug sdImage-release;
     };
   };
 }

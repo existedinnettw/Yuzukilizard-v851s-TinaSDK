@@ -21,6 +21,7 @@
 
   environment.systemPackages = [
     lvgl-demo
+    (pkgs.callPackage ../atomic-write {})
     # dump display/DSI/I2C registers for comparison with the vendor kernel
     (pkgs.writeShellScriptBin "lizard-regdump" (builtins.readFile ../lizard-regdump.sh))
     # camera (raw capture + debayer) and the VE hardware encoder
