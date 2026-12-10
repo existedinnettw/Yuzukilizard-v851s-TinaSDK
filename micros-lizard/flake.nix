@@ -66,7 +66,7 @@
 
     # ---- debug: ext4, writable ------------------------------------------
     debugToplevel = debug.config.system.build.toplevel;
-    debugCmdline = "console=ttyS0,115200 earlycon=uart8250,mmio32,0x02500000 loglevel=8 root=/dev/mmcblk0p2 rootwait rootfstype=ext4 rw init=/sbin/init panic=5 vt.global_cursor_default=0";
+    debugCmdline = "console=ttyS0,115200 earlycon=uart8250,mmio32,0x02500000 loglevel=8 root=/dev/mmcblk0p2 rootwait rootfstype=ext4 rw init=/sbin/init panic=5 vt.global_cursor_default=0 firmware_class.path=/etc/firmware";
     debugRootfs = pkgs.callPackage (pkgs.path + "/nixos/lib/make-ext4-fs.nix") {
       storePaths = [debugToplevel];
       volumeLabel = "micros";
@@ -80,7 +80,7 @@
 
     # ---- release: squashfs + tmpfs overlay ------------------------------
     releaseToplevel = release.config.system.build.toplevel;
-    releaseCmdline = "console=ttyS0,115200 loglevel=4 root=/dev/mmcblk0p2 rootwait rootfstype=squashfs ro init=/sbin/init panic=5 vt.global_cursor_default=0";
+    releaseCmdline = "console=ttyS0,115200 loglevel=4 root=/dev/mmcblk0p2 rootwait rootfstype=squashfs ro init=/sbin/init panic=5 vt.global_cursor_default=0 firmware_class.path=/etc/firmware";
     rbusybox = release.pkgs.busybox;
 
     # PID 1 on the squashfs: put a tmpfs-backed overlay over the read-only

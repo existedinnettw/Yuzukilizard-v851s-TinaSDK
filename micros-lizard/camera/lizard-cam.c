@@ -1,12 +1,22 @@
 /*
- * lizard-cam: raw Bayer capture from the V853 CSI (/dev/video0) with a
- * software 2x2-binning debayer (no ISP on the mainline path).
+ * lizard-cam: capture from the V853 CSI (/dev/video0).
+ *
+ * Two paths:
+ *  - raw Bayer (default): software 2x2-binning debayer on the CPU;
+ *  - ISP (-y WxH): the hardware ISP delivers NV12 at WxH (scaled by the
+ *    VIPP); this program only runs the 3A loop: auto exposure through the
+ *    sensor controls and grey-world white balance through the ISP's
+ *    red/blue balance controls.
  *
  *   lizard-cam [-d /dev/video0] [-n frames] [-e exposure] [-g gain]
  *              [-a] [-o out.nv12|-] [-p thumb.ppm] [-s scale] [-r raw.bin]
+ *              [-y WxH] [-w]
  *
- *   -o   write NV12 at half resolution (960x540 for 1080p) per frame;
- *        "-" = stdout, e.g. | cedar-venc -i - -W 960 -H 540 -o x.h264
+ *   -y   use the ISP, NV12 output of WxH (e.g. 1920x1080, 960x540)
+ *   -w   (ISP) auto white balance
+ *   -o   write NV12 per frame (raw path: at half resolution, 960x540 for
+ *        1080p; ISP path: at WxH); "-" = stdout, e.g.
+ *        | cedar-venc -i - -W 960 -H 540 -o x.h264
  *   -p   write the last frame as a PPM, downscaled by -s (default 4)
  *   -r   write the last raw frame (16-bit LE samples) as-is
  *   -a   simple auto exposure/gain on the green channel
@@ -208,6 +218,96 @@ static void write_ppm(const char *path, const uint16_t *raw, int w, int h,
 	fprintf(stderr, "wrote %s (%dx%d)\n", path, ow, oh);
 }
 
+/* ISP path: statistics on a subsampled NV12 frame */
+struct ystats {
+	double y, u, v;
+	unsigned int ymax;
+};
+
+static void nv12_stats(const uint8_t *p, int w, int h, int stride,
+		       struct ystats *st)
+{
+	const uint8_t *uv = p + (size_t)stride * h;
+	unsigned long sy = 0, su = 0, sv = 0, n = 0, nc = 0;
+	int x, y;
+
+	st->ymax = 0;
+	for (y = 0; y < h; y += 8)
+		for (x = 0; x < w; x += 8) {
+			unsigned int v = p[(size_t)y * stride + x];
+
+			sy += v;
+			if (v > st->ymax)
+				st->ymax = v;
+			n++;
+		}
+	for (y = 0; y < h / 2; y += 4)
+		for (x = 0; x < w; x += 8) {
+			su += uv[(size_t)y * stride + x];
+			sv += uv[(size_t)y * stride + x + 1];
+			nc++;
+		}
+	st->y = (double)sy / n;
+	st->u = (double)su / nc;
+	st->v = (double)sv / nc;
+}
+
+static void nv12_ppm(const char *path, const uint8_t *p, int w, int h,
+		     int stride, int scale)
+{
+	const uint8_t *uv = p + (size_t)stride * h;
+	int x, y, ow = w / scale, oh = h / scale;
+	FILE *f = fopen(path, "wb");
+
+	if (!f) {
+		perror(path);
+		return;
+	}
+	fprintf(f, "P6\n%d %d\n255\n", ow, oh);
+	for (y = 0; y < oh; y++)
+		for (x = 0; x < ow; x++) {
+			int sx = x * scale, sy = y * scale;
+			/* full range BT.601 */
+			int Y = p[(size_t)sy * stride + sx];
+			int U = uv[(size_t)(sy / 2) * stride + (sx & ~1)] - 128;
+			int V = uv[(size_t)(sy / 2) * stride + (sx & ~1) + 1] - 128;
+			uint8_t px[3] = {
+				clip8(Y + (359 * V >> 8)),
+				clip8(Y - ((88 * U + 183 * V) >> 8)),
+				clip8(Y + (454 * U >> 8)),
+			};
+
+			fwrite(px, 1, 3, f);
+		}
+	fclose(f);
+	fprintf(stderr, "wrote %s (%dx%d)\n", path, ow, oh);
+}
+
+static void set_exposure(int fd, double k, int *exposure, int *gain,
+			 int emin, int emax, int gmin, int gmax)
+{
+	long tot = (long)*exposure * *gain;
+
+	if (k > 2)
+		k = 2;
+	if (k < 0.5)
+		k = 0.5;
+	tot = (long)(tot * k);
+	/* exposure first, then analogue gain */
+	*exposure = tot / gmin;
+	if (*exposure > emax)
+		*exposure = emax;
+	if (*exposure < emin)
+		*exposure = emin;
+	*gain = tot / *exposure;
+	if (*gain > gmax)
+		*gain = gmax;
+	if (*gain < gmin)
+		*gain = gmin;
+	set_ctrl(fd, V4L2_CID_EXPOSURE, *exposure);
+	set_ctrl(fd, V4L2_CID_ANALOGUE_GAIN, *gain);
+}
+
 static double now(void)
 {
 	struct timespec ts;
@@ -229,9 +329,10 @@ int main(int argc, char **argv)
 	FILE *fo = NULL;
 	double t0;
 	int wbr = 256, wbb = 256, black = 64, uncached = 0;
+	int isp = 0, yw = 0, yh = 0, awb = 0, rgain = 256, bgain = 256;
 	double tp, tproc = 0;
 
-	while ((opt = getopt(argc, argv, "d:n:e:g:ao:p:s:r:k:u")) != -1) {
+	while ((opt = getopt(argc, argv, "d:n:e:g:ao:p:s:r:k:uy:w")) != -1) {
 		switch (opt) {
 		case 'd': dev = optarg; break;
 		case 'n': frames = atoi(optarg); break;
@@ -244,6 +345,14 @@ int main(int argc, char **argv)
 		case 'p': ppm = optarg; break;
 		case 's': scale = atoi(optarg) & ~1; break;
 		case 'r': rawout = optarg; break;
+		case 'y':
+			if (sscanf(optarg, "%dx%d", &yw, &yh) != 2) {
+				fprintf(stderr, "-y WxH\n");
+				return 2;
+			}
+			isp = 1;
+			break;
+		case 'w': awb = 1; break;
 		default:
 			fprintf(stderr, "see source header for usage\n");
 			return 2;
@@ -264,6 +373,28 @@ int main(int argc, char **argv)
 	if (xioctl(fd, VIDIOC_G_FMT, &fmt) < 0) {
 		perror("G_FMT");
 		return 1;
+	}
+	if (isp) {
+		fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_NV12;
+		fmt.fmt.pix.width = yw;
+		fmt.fmt.pix.height = yh;
+		if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+			perror("S_FMT NV12");
+			return 1;
+		}
+		if (fmt.fmt.pix.pixelformat != V4L2_PIX_FMT_NV12) {
+			fprintf(stderr, "no ISP (NV12) support on %s\n", dev);
+			return 1;
+		}
+	} else if (fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_NV12) {
+		/* back to the sensor's raw format */
+		fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_SRGGB10;
+		fmt.fmt.pix.width = 1920;
+		fmt.fmt.pix.height = 1080;
+		if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+			perror("S_FMT raw");
+			return 1;
+		}
 	}
 	w = fmt.fmt.pix.width;
 	h = fmt.fmt.pix.height;
@@ -320,10 +451,16 @@ int main(int argc, char **argv)
 		}
 	}
 
-	if (out) {
+	if (out && !isp) {
 		nv12 = malloc((size_t)(w / 2) * (h / 2) * 3 / 2);
 		fo = strcmp(out, "-") ? fopen(out, "wb") : stdout;
 		if (!nv12 || !fo) {
+			perror(out);
+			return 1;
+		}
+	} else if (out) {
+		fo = strcmp(out, "-") ? fopen(out, "wb") : stdout;
+		if (!fo) {
 			perror(out);
 			return 1;
 		}
@@ -351,6 +488,50 @@ int main(int argc, char **argv)
 		if (xioctl(fd, VIDIOC_DQBUF, &b) < 0) {
 			perror("DQBUF");
 			break;
+		}
+
+		if (isp) {
+			const uint8_t *p = bufs[b.index].p;
+			int bpl = fmt.fmt.pix.bytesperline;
+			struct ystats ys;
+
+			tp = now();
+			nv12_stats(p, w, h, bpl, &ys);
+			tproc += now() - tp;
+			get_ctrl(fd, V4L2_CID_RED_BALANCE, &rgain);
+			get_ctrl(fd, V4L2_CID_BLUE_BALANCE, &bgain);
+			fprintf(stderr, "frame %3d seq %u: Y %.0f (max %u) U %.1f V %.1f  exp %d gain %d  wb R %d B %d\n",
+				i, b.sequence, ys.y, ys.ymax, ys.u, ys.v, exposure,
+				gain, rgain, bgain);
+			if (fo)
+				fwrite(p, 1, (size_t)bpl * h * 3 / 2, fo);
+			if (i == frames - 1 && ppm)
+				nv12_ppm(ppm, p, w, h, bpl, scale);
+			if (ae && ys.y > 0)
+				/* output is gamma encoded: ~linear^(1/2.2) */
+				set_exposure(fd, pow(110.0 / ys.y, 1.5), &exposure,
+					     &gain, emin, emax, gmin, gmax);
+			if (awb) {
+				/* grey world on approximate RGB means */
+				double R = ys.y + 1.402 * (ys.v - 128);
+				double G = ys.y - 0.344 * (ys.u - 128) -
+					   0.714 * (ys.v - 128);
+				double B = ys.y + 1.772 * (ys.u - 128);
+
+				if (R > 8 && B > 8 && G > 8) {
+					rgain = (int)(rgain * pow(G / R, 0.7));
+					bgain = (int)(bgain * pow(G / B, 0.7));
+					rgain = rgain < 64 ? 64 : rgain > 4095 ? 4095 : rgain;
+					bgain = bgain < 64 ? 64 : bgain > 4095 ? 4095 : bgain;
+					set_ctrl(fd, V4L2_CID_RED_BALANCE, rgain);
+					set_ctrl(fd, V4L2_CID_BLUE_BALANCE, bgain);
+				}
+			}
+			if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
+				perror("QBUF");
+				break;
+			}
+			continue;
 		}
 
 		tp = now();
@@ -382,29 +563,10 @@ int main(int argc, char **argv)
 			}
 		}
 
-		if (ae && mg > 0) {
+		if (ae && mg > 0)
 			/* target ~20% of full scale on green */
-			double k = 200.0 / mg;
-			long tot = (long)exposure * gain;
-
-			if (k > 2)
-				k = 2;
-			if (k < 0.5)
-				k = 0.5;
-			tot = (long)(tot * k);
-			exposure = tot / 64;
-			if (exposure > emax)
-				exposure = emax;
-			if (exposure < emin)
-				exposure = emin;
-			gain = tot / exposure;
-			if (gain > gmax)
-				gain = gmax;
-			if (gain < gmin)
-				gain = gmin;
-			set_ctrl(fd, V4L2_CID_EXPOSURE, exposure);
-			set_ctrl(fd, V4L2_CID_ANALOGUE_GAIN, gain);
-		}
+			set_exposure(fd, 200.0 / mg, &exposure, &gain, emin,
+				     emax, gmin, gmax);
 
 		if (xioctl(fd, VIDIOC_QBUF, &b) < 0) {
 			perror("QBUF");

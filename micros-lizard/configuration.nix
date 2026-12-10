@@ -1,4 +1,4 @@
-{pkgs, lib, ...}: let
+{pkgs, lib, config, ...}: let
   lvgl-demo = pkgs.callPackage ./lvgl-demo {};
 in {
   # Shared by the debug and release profiles (profiles/*.nix).
@@ -13,6 +13,13 @@ in {
   # previous boot, tee is not found, stdout becomes a broken pipe and the
   # Rust init panics (exit 101) on every boot after the first.
   boot.init.stage2Path = "/run/booted-system/sw/bin:${pkgs.busybox}/bin";
+
+  # ISP tuning for the camera (allwinner/sun8i-v853-isp-gc2053.bin). There is
+  # no initrd and no /lib on the root, so the firmware is linked to
+  # /etc/firmware and the kernel is pointed there (firmware_class.path in
+  # flake.nix).
+  hardware.firmware = [(pkgs.callPackage ./camera/isp-firmware.nix {})];
+  environment.etc."firmware".source = "${config.hardware.firmware}/lib/firmware";
 
   # Allwinner VE encoder blobs (cedarc/).
   nixpkgs.config.allowUnfreePredicate = pkg: lib.getName pkg == "cedarc-v853";

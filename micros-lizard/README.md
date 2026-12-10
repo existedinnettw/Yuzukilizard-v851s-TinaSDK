@@ -102,10 +102,40 @@ writes each profile's command line into the DTB with `fdtput`; setting
 ## Camera and video encoder
 
 Mainline has neither a V853 camera driver nor a VE encoder, so both are
-added here (`linux/0008`–`0010`). They are written from the V853 BSP 4.9
-sources (lindenis-v853-lichee-linux-4.9).
+added here (`linux/0008`–`0011`). They are written from the V853 BSP 4.9
+sources (lindenis-v853-lichee-linux-4.9) and the V853 RTOS vin/ISP sources.
 
-**Camera (raw only, no ISP).** `linux/0010` adds a small V4L2 capture driver
+**Camera with the hardware ISP (NV12).** `linux/0011` adds the ISP600 and
+VIPP scaler path: MIPI → parser 0 → ISP 0 → VIPP 0 → DMA 0, output NV12 at
+any size up to 1920x1080 (the scaler crops to the output aspect). The ISP
+does black level, defect pixel, denoise, demosaic, white balance, CCM,
+gamma, sharpening and the YUV conversion in hardware, at the sensor's
+~28 fps (1080p ~26 fps), with no CPU work. Its settings are Allwinner's
+GC2053 tuning, a 30 KB register/table image that the driver loads with
+`request_firmware("allwinner/sun8i-v853-isp-gc2053.bin")` at the first
+NV12 stream (`camera/isp-firmware.nix` builds it from the vendor header
+with `camera/isp-fw.py`; `firmware_class.path=/etc/firmware`). White
+balance gains are V4L2 controls (`red_balance`, `blue_balance`, 256 =
+1.0, defaults from the tuning). There is no ISP 3A in the kernel; the
+vendor's AE/AWB algorithms are a closed library. `lizard-cam -y WxH` uses
+this path, `-a` runs AE on the Y mean, `-w` grey-world AWB on the gains.
+
+- The tuning's statistics windows (histograms, AE grid) are for a
+  1920x1088 input. A window past the last input line stalls the ISP in its
+  first frame (START, then FRAME_LOST every frame), so the driver fits them
+  to the real input size.
+- The DMA's plane 1 (CbCr) address register is 0x228, as in the vendor
+  header; the vendor code computes 0x224 (`F0_BUFA + buf * 4`). A wrong
+  plane address made the DMA write to physical address 0 and froze the
+  board.
+
+```sh
+lizard-cam -y 480x270 -n 60 -a -p /tmp/snap.ppm -s 1
+# not yet tested with the ISP:
+lizard-cam -y 1280x720 -n 300 -a -o - | cedar-venc -i - -W 1280 -H 720 -n 300 -o /tmp/isp.h264
+```
+
+**Camera, raw.** `linux/0010` adds a small V4L2 capture driver
 (`sun8i-v853-csi`). The path is MIPI CSI-2 D-PHY A (2 lanes) → parser 0 →
 DMA 0 → `/dev/video0`. As in the vendor driver for raw formats, the ISP and
 scaler stay off. `linux/0009` adds a GC2053 sensor driver (1920x1080@30,
