@@ -25,5 +25,6 @@ linuxManualConfig {
     ./0008-staging-media-sunxi-cedar-ve.patch
     ./0009-media-i2c-gc2053.patch
     ./0010-media-sunxi-v853-csi-raw-capture.patch
+    ./0011-media-sunxi-v853-csi-isp.patch
   ];
 }
